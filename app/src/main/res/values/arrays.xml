@@ -17,7 +17,8 @@
         <item>RAINBOW</item>
         <item>EXPRESSIVE</item>
         <item>FRUIT_SALAD</item>
-        <item>SPRITZ (RECOMMENDED)</item>
+        <item>SPRITZ</item>
+        <item>System theme (do not override)</item>
     </string-array>
     <string-array name="color_type_values">
         <item>0</item>
@@ -26,6 +27,33 @@
         <item>3</item>
         <item>4</item>
         <item>5</item>
+        <item>system</item>
+    </string-array>
+    <string-array name="scroll_speed_settle_options">
+        <item>0.15 s</item>
+        <item>0.2 s</item>
+        <item>0.3 s</item>
+        <item>0.5 s</item>
+        <item>0.8 s</item>
+    </string-array>
+    <string-array name="scroll_speed_settle_values">
+        <item>150</item>
+        <item>200</item>
+        <item>300</item>
+        <item>500</item>
+        <item>800</item>
+    </string-array>
+    <string-array name="scroll_speed_max_after_lift_options">
+        <item>0.5 s</item>
+        <item>0.8 s</item>
+        <item>1.2 s</item>
+        <item>4 s</item>
+    </string-array>
+    <string-array name="scroll_speed_max_after_lift_values">
+        <item>500</item>
+        <item>800</item>
+        <item>1200</item>
+        <item>4000</item>
     </string-array>
     <string-array name="static_lockscreen_options">
         <item>Large Moon</item>
@@ -103,6 +131,7 @@
         <item>Open Menu</item>
         <item>Toggle Night Light</item>
         <item>Toggle Backlight</item>
+        <item>Offline (dumb phone)</item>
         <item>Nothing</item>
     </string-array>
     <string-array name="button_action_values">
@@ -115,6 +144,7 @@
         <item>open_menu</item>
         <item>toggle_night_light</item>
         <item>toggle_backlight</item>
+        <item>offline</item>
         <item>dummy</item>
     </string-array>
     <string-array name="button_action_entries_screen_off">

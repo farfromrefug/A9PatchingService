@@ -8,7 +8,17 @@
     <string name="clear">Clear</string>
     <string name="refresh_mode">Refresh Mode</string>
     <string name="static_aod_opacity">Static AOD Opacity</string>
-    <string name="opaque">Opaque</string>
-    <string name="semiopaque">Semiopaque</string>
-    <string name="semiclear">Semiclear</string>
+    <string name="opaque">Solid</string>
+    <string name="semiopaque">Dense</string>
+    <string name="semiclear">Light</string>
+    <string name="colors">Colors</string>
+    <string name="reset">Reset</string>
+    <string name="text_and_icons">Text/icons</string>
+    <string name="panel_contrast">Contrast</string>
+    <string name="panel_black">Black</string>
+    <string name="panel_white">White</string>
+    <string name="reader_on">Reader ON</string>
+    <string name="reader_off">Reader OFF</string>
+    <string name="scroll_speed_on">Scroll ON</string>
+    <string name="scroll_speed_off">Scroll OFF</string>
 </resources>

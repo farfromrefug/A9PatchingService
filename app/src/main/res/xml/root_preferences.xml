@@ -26,7 +26,7 @@
             app:summary="Select an action for long button press"
             app:entries="@array/button_action_entries"
             app:entryValues="@array/button_action_values"
-            app:defaultValue="dummy"
+            app:defaultValue="offline"
             app:dialogTitle="Choose an action for long press" />
 
         <ListPreference
@@ -116,6 +116,11 @@
             app:title="Set Refresh Mode to Clear on Lock" />
 
         <SwitchPreferenceCompat
+            app:key="clear_on_lock"
+            app:summary="Clean ghosting off the always-on display after locking"
+            app:title="Full Refresh on Lock" />
+
+        <SwitchPreferenceCompat
             app:key="double_tap_to_wake"
             app:summary="Wake the screen by tapping twice. Can wake in a pocket."
             app:title="Double Tap to Wake" />
@@ -136,6 +141,30 @@
             app:entries="@array/refresh_options"
             app:entryValues="@array/refresh_values"
             app:defaultValue="2" />
+
+        <SwitchPreferenceCompat
+            app:key="scroll_speed_boost"
+            app:title="Speed While Scrolling"
+            app:summary="Use Speed while a finger scrolls, then return to the app's mode once the scroll settles."
+            app:defaultValue="false" />
+
+        <ListPreference
+            app:dependency="scroll_speed_boost"
+            app:key="scroll_speed_settle"
+            app:title="Leave Speed When Still For"
+            app:summary="%s without panel updates after the finger lifts; the app's mode then cleans the scrolled area."
+            app:entries="@array/scroll_speed_settle_options"
+            app:entryValues="@array/scroll_speed_settle_values"
+            app:defaultValue="150" />
+
+        <ListPreference
+            app:dependency="scroll_speed_boost"
+            app:key="scroll_speed_max_after_lift"
+            app:title="Keep Speed After Lifting At Most"
+            app:summary="%s; the rest of a long fling is drawn in the app's mode."
+            app:entries="@array/scroll_speed_max_after_lift_options"
+            app:entryValues="@array/scroll_speed_max_after_lift_values"
+            app:defaultValue="800" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="Color Scheme">
@@ -144,7 +173,7 @@
             app:title="Color Scheme Type"
             app:entries="@array/color_type_options"
             app:entryValues="@array/color_type_values"
-            app:defaultValue="5" />
+            app:defaultValue="system" />
 
         <com.lmqr.ha9_comp_service.ColorProgressPreference
             app:key="color_scheme_color"
@@ -152,6 +181,80 @@
             app:updatesContinuously="false"
             app:min="0"
             android:max="100"/>
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="Colors">
+        <SwitchPreferenceCompat
+            app:key="colors_enabled"
+            app:title="Recolor Apps"
+            app:summary="Default for apps hooked by LSPosed; each app can override it in the pop-up"
+            app:defaultValue="true" />
+
+        <SeekBarPreference
+            app:key="colors_line_threshold"
+            app:title="Text and Icons Threshold"
+            app:summary="Darker than this becomes black, lighter becomes white"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="70" />
+
+        <SeekBarPreference
+            app:key="colors_fill_dark"
+            app:title="Dark Fill Cutoff"
+            app:summary="Backgrounds darker than this become black"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="50" />
+
+        <SeekBarPreference
+            app:key="colors_fill_light"
+            app:title="Light Fill Cutoff"
+            app:summary="Backgrounds lighter than this become white"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="90" />
+
+        <SeekBarPreference
+            app:key="colors_light_gray"
+            app:title="Light Gray Level"
+            app:summary="Backgrounds between the cutoffs in Clear mode"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="80" />
+
+        <SwitchPreferenceCompat
+            app:key="colors_dither_images"
+            app:title="Dither Images in Clear"
+            app:summary="Spreads photos over the panel's 16 grey levels so gradients do not band. Works in apps hooked by LSPosed, even with recoloring off"
+            app:defaultValue="true" />
+
+        <SeekBarPreference
+            app:key="colors_epd_contrast"
+            app:title="Panel Contrast"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="0" />
+
+        <SeekBarPreference
+            app:key="colors_epd_black"
+            app:title="Panel Black Threshold"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="30" />
+
+        <SeekBarPreference
+            app:key="colors_epd_white"
+            app:title="Panel White Threshold"
+            app:showSeekBarValue="true"
+            app:min="0"
+            android:max="100"
+            app:defaultValue="20" />
     </PreferenceCategory>
 
 </PreferenceScreen>

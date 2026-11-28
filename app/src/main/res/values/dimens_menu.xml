@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The frame is inset 4dp from the panel edge; content keeps 16dp inside it. -->
+    <dimen name="menu_padding_horizontal">20dp</dimen>
+    <dimen name="menu_padding_top">16dp</dimen>
+    <dimen name="menu_padding_bottom">24dp</dimen>
+    <dimen name="menu_control_height">44dp</dimen>
+    <dimen name="menu_title_gap">8dp</dimen>
+    <dimen name="menu_group_gap">16dp</dimen>
+    <dimen name="menu_night_mode_width">88dp</dimen>
+</resources>

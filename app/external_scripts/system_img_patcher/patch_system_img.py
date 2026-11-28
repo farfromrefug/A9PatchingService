@@ -1,10 +1,15 @@
 from smali_patcher import *
+import base64
+import glob
+import hashlib
 import sys
 import re
 import os
 import shutil
+import struct
 import subprocess
 import xml.etree.ElementTree as ET
+import zipfile
 import logging
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -30,7 +35,37 @@ class MountImage:
         run_command(f'umount {self.mount_point}')
         logging.info(f"Unmounted {self.image_path} from {self.mount_point}")
 
+ANDROID_14_SDK = 34
+WAKE_REASON_POWER_BUTTON = 1
+VIBRATION_SCALE_BOOST = 0.3
+
+def certificate_sha256(pem_path):
+    with open(pem_path, "r") as file:
+        pem = file.read()
+    der_base64 = "".join(line for line in pem.splitlines() if line and not line.startswith("-----"))
+    return hashlib.sha256(base64.b64decode(der_base64)).hexdigest()
+
+def gsi_signed_with_platform_key(framework_res_path):
+    certificates = run_command(f'apksigner verify --print-certs "{framework_res_path}"', quiet = True)
+    signer_digests = re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", certificates)
+    return certificate_sha256("../platform.x509.pem") in signer_digests
+
+def float_bits(value):
+    return hex(struct.unpack('>I', struct.pack('>f', value))[0])
+
+def read_system_sdk(build_prop_path):
+    with open(build_prop_path, "r") as file:
+        for line in file:
+            if line.startswith("ro.build.version.sdk="):
+                return int(line.split("=", 1)[1])
+    raise ValueError(f"ro.build.version.sdk not found in {build_prop_path}")
+
 keep_scale_count = 0
+# Patches this fork leaves off: volume key wake and the brightness flip are handled by the
+# daemon and the settings app instead, and the stock ColorFade off animation is kept as is.
+PATCH_VOLUME_WAKE = False
+PATCH_COLOR_FADE_OFF_ANIMATOR = False
+
 def patch_OverrideAnimatorScale(instruction):
     global keep_scale_count
     registers = instruction.get_n_free_registers(1)
@@ -66,6 +101,33 @@ def patch_services_jar():
                 f'invoke-static {{{register1}, {register2}}}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
             ]
 
+    def load_vibration_caller_info(method, register):
+        package = method.parent.base_dir
+        if 'SingleVibrationSession' in method.details.parameters:
+            return [
+                f'invoke-virtual {{p1}}, {package}/SingleVibrationSession;->getCallerInfo(){package}/VibrationSession$CallerInfo;',
+                f'move-result-object {register}',
+            ], f'{package}/VibrationSession$CallerInfo;'
+        return [
+            f'iget-object {register}, p1, {package}/Vibration;->callerInfo:{package}/Vibration$CallerInfo;',
+        ], f'{package}/Vibration$CallerInfo;'
+
+    def patch_scaleLevelToScaleFactor(method):
+        new_method = SmaliMethod(method.header, method.parent)
+        new_method.name = "tempScaleLevelToScaleFactor"
+        method.parent.items.append(('method', new_method))
+        method.name = "originalScaleLevelToScaleFactor"
+        new_method.add_instruction('.locals 1')
+        for instruction in [
+            f'invoke-virtual {{p0, p1}}, {method.parent.class_name}->originalScaleLevelToScaleFactor(I)F',
+            'move-result v0',
+            'mul-float v0, v0, v0',
+            f'const p1, {float_bits(VIBRATION_SCALE_BOOST)}',
+            'add-float v0, v0, p1',
+            'return v0',
+        ]:
+            new_method.add_instruction(instruction)
+
     invokeVibrationLocked = None
     def extract_invokeVibrationLocked(instruction):
         nonlocal invokeVibrationLocked
@@ -95,9 +157,9 @@ def patch_services_jar():
         method.parent.items.append(('method', new_method))
         method.name = "originalStartVibrationLocked"
         new_method.add_instruction('.locals 5')
-        for instruction in [
-            f'iget-object v0, p1, {method.parent.base_dir}/Vibration;->callerInfo:{method.parent.base_dir}/Vibration$CallerInfo;',
-            f'iget-object v0, v0, {method.parent.base_dir}/Vibration$CallerInfo;->attrs:Landroid/os/VibrationAttributes;',
+        load_caller_info, caller_info_class = load_vibration_caller_info(method, 'v0')
+        for instruction in load_caller_info + [
+            f'iget-object v0, v0, {caller_info_class}->attrs:Landroid/os/VibrationAttributes;',
             'invoke-virtual {v0}, Landroid/os/VibrationAttributes;->getUsage()I',
             'move-result v0',
             'const/16 v1, 0x0',
@@ -456,418 +518,441 @@ def patch_services_jar():
             f"invoke-virtual {{{instruction.registers[0]}, {registers[0]}}}, Landroid/animation/ObjectAnimator;->setInterpolator(Landroid/animation/TimeInterpolator;)V",
         ])
 
-    # def patch_interceptKeyBeforeQueueing(method):
-    #     first_instruction = method.first_instruction
-    #     first_instruction.expand_after([
-    #         'move-object/from16 v0, p0',
-    #         'move-object/from16 v1, p1',
-    #         f'invoke-direct {{v0, v1}}, {method.parent.class_name}->handleWakeUpOnVolume(Landroid/view/KeyEvent;)Z',
-    #         'move-result v0',
-    #         'if-eqz v0, :dont_skip',
-    #         'const v0, 0x0',
-    #         'return v0',
-    #         ':dont_skip',
-    #     ])
-    #     method.parent.items.append((
-    #                 'method',
-    #                 SmaliMethod(
-    #                     '.method private handleWakeUpOnVolume(Landroid/view/KeyEvent;)Z',
-    #                     method.parent,
-    #                     initial_instructions = [
-    #                         '.locals 4',
+    def wake_up_from_power_key(phone_window_manager):
+        class_name = phone_window_manager.class_name
+        if phone_window_manager.has_method(MethodDetails(name = "wakeUpFromPowerKey", parameters = "J")):
+            return [f'invoke-direct {{p0, v1, v2}}, {class_name}->wakeUpFromPowerKey(J)V']
+        wake_up_policy = 'Lcom/android/server/policy/WindowWakeUpPolicy;'
+        return [
+            f'iget-object v3, p0, {class_name}->mWindowWakeUpPolicy:{wake_up_policy}',
+            f'const/4 v4, {hex(WAKE_REASON_POWER_BUTTON)}',
+            'const-string v5, "android.policy:POWER"',
+            f'invoke-virtual {{v3, v1, v2, v4, v5}}, {wake_up_policy}->wakeUp(JILjava/lang/String;)V',
+        ]
 
-    #                         'const-string v0, "sys.wakeup_on_volume"',
-    #                         'invoke-static {v0}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
-    #                         'move-result-object v0',
-    #                         'const-string v1, "1"',
-    #                         'invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z',
-    #                         'move-result v0',
-    #                         'if-eqz v0, :return_no_action',
+    input_manager = (
+        'Landroid/hardware/input/InputManagerGlobal;'
+        if read_system_sdk("d/system/build.prop") >= ANDROID_14_SDK
+        else 'Landroid/hardware/input/InputManager;'
+    )
 
-    #                         'invoke-virtual {p1}, Landroid/view/KeyEvent;->getKeyCode()I',
-    #                         'move-result v0',
-    #                         'const v1, 0x1a', # POWER
-    #                         'if-eq v0, v1, :on_power_event',
-    #                         'const v1, 0x18', # VOLUME UP
-    #                         'if-eq v0, v1, :is_volume_event',
-    #                         'const v1, 0x19', # VOLUME DOWN
-    #                         'if-ne v0, v1, :return_no_action',
+    def inject_input_event(event_register):
+        return [
+            f'invoke-static {{}}, {input_manager}->getInstance(){input_manager}',
+            'move-result-object v0',
+            'const/4 v2, 0x0',
+            f'invoke-virtual {{v0, {event_register}, v2}}, {input_manager}->injectInputEvent(Landroid/view/InputEvent;I)Z',
+        ]
 
-    #                         ':is_volume_event',
-    #                         'invoke-virtual {p1}, Landroid/view/KeyEvent;->getAction()I',
-    #                         'move-result v0',
-    #                         'if-eqz v0, :on_key_down',
-    #                         'const v1, 0x1',
-    #                         'if-ne v0, v1, :return_no_action',
-    #                         f'invoke-direct {{p0, p1}}, {method.parent.class_name}->handleVolumeKeyEventUp(Landroid/view/KeyEvent;)Z',
-    #                         'move-result v0',
-    #                         'return v0',
+    def patch_interceptKeyBeforeQueueing(method):
+        first_instruction = method.first_instruction
+        first_instruction.expand_after([
+            'move-object/from16 v0, p0',
+            'move-object/from16 v1, p1',
+            f'invoke-direct {{v0, v1}}, {method.parent.class_name}->handleWakeUpOnVolume(Landroid/view/KeyEvent;)Z',
+            'move-result v0',
+            'if-eqz v0, :dont_skip',
+            'const v0, 0x0',
+            'return v0',
+            ':dont_skip',
+        ])
+        method.parent.items.append((
+                    'method',
+                    SmaliMethod(
+                        '.method private handleWakeUpOnVolume(Landroid/view/KeyEvent;)Z',
+                        method.parent,
+                        initial_instructions = [
+                            '.locals 4',
 
-    #                         ':on_key_down',
-    #                         f'invoke-direct {{p0, p1}}, {method.parent.class_name}->handleVolumeKeyEventDown(Landroid/view/KeyEvent;)Z',
-    #                         'move-result v0',
-    #                         'return v0',
+                            'const-string v0, "sys.wakeup_on_volume"',
+                            'invoke-static {v0}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
+                            'move-result-object v0',
+                            'const-string v1, "1"',
+                            'invoke-virtual {v1, v0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z',
+                            'move-result v0',
+                            'if-eqz v0, :return_no_action',
 
-    #                         ':on_power_event',
-    #                         'const-string v2, "sys.linevibrator_touch"',
-    #                         'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
-    #                         'move-result-object v0',
-    #                         ':try_number_type_start',
-    #                         'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
-    #                         'move-result v0',
-    #                         ':try_number_type_end',
-    #                         '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
-    #                         'if-gez v0, :skip_flipping',
-    #                         'const v1, 0x0',
-    #                         'sub-int v0, v1, v0',
-    #                         'new-instance v1, Ljava/lang/StringBuilder;',
-    #                         'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
-    #                         'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
-    #                         'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
-    #                         'move-result-object v1',
-    #                         'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
-    #                         ':skip_flipping',
+                            'invoke-virtual {p1}, Landroid/view/KeyEvent;->getKeyCode()I',
+                            'move-result v0',
+                            'const v1, 0x1a', # POWER
+                            'if-eq v0, v1, :on_power_event',
+                            'const v1, 0x18', # VOLUME UP
+                            'if-eq v0, v1, :is_volume_event',
+                            'const v1, 0x19', # VOLUME DOWN
+                            'if-ne v0, v1, :return_no_action',
 
-    #                         ':return_no_action',
-    #                         'const/4 v0, 0x0',
-    #                         'return v0',
-    #                     ]
-    #                 )
-    #             ))
+                            ':is_volume_event',
+                            'invoke-virtual {p1}, Landroid/view/KeyEvent;->getAction()I',
+                            'move-result v0',
+                            'if-eqz v0, :on_key_down',
+                            'const v1, 0x1',
+                            'if-ne v0, v1, :return_no_action',
+                            f'invoke-direct {{p0, p1}}, {method.parent.class_name}->handleVolumeKeyEventUp(Landroid/view/KeyEvent;)Z',
+                            'move-result v0',
+                            'return v0',
 
-    #     method.parent.items.append((
-    #         'method',
-    #         SmaliMethod(
-    #             '.method private handleVolumeKeyEventUp(Landroid/view/KeyEvent;)Z',
-    #             method.parent,
-    #             initial_instructions = [
-    #                 '.locals 4',
+                            ':on_key_down',
+                            f'invoke-direct {{p0, p1}}, {method.parent.class_name}->handleVolumeKeyEventDown(Landroid/view/KeyEvent;)Z',
+                            'move-result v0',
+                            'return v0',
 
-    #                 # RELEASE WAKELOCK
-    #                 f'iget-object v0, p0, {method.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
-    #                 'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->isHeld()Z',
-    #                 'move-result v1',
-    #                 'if-eqz v1, :delay_up_key',
-    #                 'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->release()V',
+                            ':on_power_event',
+                            'const-string v2, "sys.linevibrator_touch"',
+                            'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
+                            'move-result-object v0',
+                            ':try_number_type_start',
+                            'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
+                            'move-result v0',
+                            ':try_number_type_end',
+                            '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
+                            'if-gez v0, :skip_flipping',
+                            'const v1, 0x0',
+                            'sub-int v0, v1, v0',
+                            'new-instance v1, Ljava/lang/StringBuilder;',
+                            'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
+                            'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
+                            'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
+                            'move-result-object v1',
+                            'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
+                            ':skip_flipping',
 
-    #                 # POST MESSAGES TO TURN SCREEN OFF
-    #                 f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
+                            ':return_no_action',
+                            'const/4 v0, 0x0',
+                            'return v0',
+                        ]
+                    )
+                ))
 
-    #                 f'const v1, {hex(595)}',
-    #                 'invoke-virtual {v0, v1}, Landroid/os/Handler;->removeMessages(I)V',
+        method.parent.items.append((
+            'method',
+            SmaliMethod(
+                '.method private handleVolumeKeyEventUp(Landroid/view/KeyEvent;)Z',
+                method.parent,
+                initial_instructions = [
+                    '.locals 4',
 
-    #                 f'const v1, {hex(596)}',
-    #                 'invoke-virtual {v0, v1}, Landroid/os/Handler;->removeMessages(I)V',
+                    # RELEASE WAKELOCK
+                    f'iget-object v0, p0, {method.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
+                    'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->isHeld()Z',
+                    'move-result v1',
+                    'if-eqz v1, :delay_up_key',
+                    'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->release()V',
 
-    #                 f'const v1, {hex(595)}',
-    #                 f'const-wide v2, {hex(500)}',
-    #                 'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
+                    # POST MESSAGES TO TURN SCREEN OFF
+                    f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
 
-    #                 f'const v1, {hex(596)}',
-    #                 f'const-wide v2, {hex(2650)}',
-    #                 'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
+                    f'const v1, {hex(595)}',
+                    'invoke-virtual {v0, v1}, Landroid/os/Handler;->removeMessages(I)V',
 
-    #                 # RETURN
-    #                 'const/4 v0, 0x0',
-    #                 'return v0',
+                    f'const v1, {hex(596)}',
+                    'invoke-virtual {v0, v1}, Landroid/os/Handler;->removeMessages(I)V',
 
-    #                 ':delay_up_key',
-    #                 # COPY KEYEVENT
-    #                 'new-instance v0, Landroid/view/KeyEvent;',
-    #                 'invoke-direct {v0, p1}, Landroid/view/KeyEvent;-><init>(Landroid/view/KeyEvent;)V',
-    #                 f'iput-object v0, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
+                    f'const v1, {hex(595)}',
+                    f'const-wide v2, {hex(500)}',
+                    'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
 
-    #                 # DELAY SENDING UP EVENT
-    #                 f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
-    #                 f'const v1, {hex(601)}',
-    #                 f'const-wide v2, {hex(250)}',
-    #                 'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
+                    f'const v1, {hex(596)}',
+                    f'const-wide v2, {hex(2650)}',
+                    'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
 
-    #                 'const/4 v0, 0x1',
-    #                 'return v0',
-    #             ]
-    #         )
-    #     ))
+                    # RETURN
+                    'const/4 v0, 0x0',
+                    'return v0',
 
-    #     method.parent.items.append((
-    #                 'method',
-    #                 SmaliMethod(
-    #                     '.method private handleVolumeKeyEventDown(Landroid/view/KeyEvent;)Z',
-    #                     method.parent,
-    #                     initial_instructions = [
-    #                         '.locals 4',
-    #                         # SKIP KEYGUARD CHANGES IF INTERACTIVE
-    #                         f'iget-object v0, p0, {method.parent.class_name}->mPowerManager:Landroid/os/PowerManager;',
-    #                         'invoke-virtual {v0}, Landroid/os/PowerManager;->isInteractive()Z',
-    #                         'move-result v1',
-    #                         'if-nez v1, :return_no_down_action',
+                    ':delay_up_key',
+                    # COPY KEYEVENT
+                    'new-instance v0, Landroid/view/KeyEvent;',
+                    'invoke-direct {v0, p1}, Landroid/view/KeyEvent;-><init>(Landroid/view/KeyEvent;)V',
+                    f'iput-object v0, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
 
-    #                         # DISABLE BACKLIGHT
-    #                         'const-string v2, "sys.linevibrator_touch"',
-    #                         'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
-    #                         'move-result-object v0',
-    #                         ':try_number_type_start',
-    #                         'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
-    #                         'move-result v0',
-    #                         ':try_number_type_end',
-    #                         '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
-    #                         'if-lez v0, :skip_flipping',
-    #                         'const v1, 0x0',
-    #                         'sub-int v0, v1, v0',
-    #                         'new-instance v1, Ljava/lang/StringBuilder;',
-    #                         'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
-    #                         'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
-    #                         'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
-    #                         'move-result-object v1',
-    #                         'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
-    #                         ':skip_flipping',
+                    # DELAY SENDING UP EVENT
+                    f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
+                    f'const v1, {hex(601)}',
+                    f'const-wide v2, {hex(250)}',
+                    'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
 
-    #                         # MAKE KEYGUARD GO AWAY
-    #                         f'invoke-virtual {{p0}}, {method.parent.class_name}->forceHideKeyguard()V',
+                    'const/4 v0, 0x1',
+                    'return v0',
+                ]
+            )
+        ))
 
-    #                         # SKIP REST IF WAKELOCK IS HELD
-    #                         f'iget-object v0, p0, {method.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
-    #                         'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->isHeld()Z',
-    #                         'move-result v1',
-    #                         'if-nez v1, :return_no_down_action',
+        method.parent.items.append((
+                    'method',
+                    SmaliMethod(
+                        '.method private handleVolumeKeyEventDown(Landroid/view/KeyEvent;)Z',
+                        method.parent,
+                        initial_instructions = [
+                            '.locals 6',
+                            # SKIP KEYGUARD CHANGES IF INTERACTIVE
+                            f'iget-object v0, p0, {method.parent.class_name}->mPowerManager:Landroid/os/PowerManager;',
+                            'invoke-virtual {v0}, Landroid/os/PowerManager;->isInteractive()Z',
+                            'move-result v1',
+                            'if-nez v1, :return_no_down_action',
 
-    #                         # WAKE UP AND ACQUIRE WAKELOCK
-    #                         'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
-    #                         'move-result-wide v1',
-    #                         f'invoke-direct {{p0, v1, v2}}, {method.parent.class_name}->wakeUpFromPowerKey(J)V',
-    #                         f'const-wide v1, {hex(2300)}',
-    #                         'invoke-virtual {v0, v1, v2}, Landroid/os/PowerManager$WakeLock;->acquire(J)V',
+                            # DISABLE BACKLIGHT
+                            'const-string v2, "sys.linevibrator_touch"',
+                            'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
+                            'move-result-object v0',
+                            ':try_number_type_start',
+                            'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
+                            'move-result v0',
+                            ':try_number_type_end',
+                            '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
+                            'if-lez v0, :skip_flipping',
+                            'const v1, 0x0',
+                            'sub-int v0, v1, v0',
+                            'new-instance v1, Ljava/lang/StringBuilder;',
+                            'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
+                            'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
+                            'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
+                            'move-result-object v1',
+                            'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
+                            ':skip_flipping',
 
-    #                         # COPY KEYEVENT
-    #                         'new-instance v0, Landroid/view/KeyEvent;',
-    #                         'invoke-direct {v0, p1}, Landroid/view/KeyEvent;-><init>(Landroid/view/KeyEvent;)V',
-    #                         f'iput-object v0, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
+                            # MAKE KEYGUARD GO AWAY
+                            f'invoke-virtual {{p0}}, {method.parent.class_name}->forceHideKeyguard()V',
 
-    #                         # DELAY SENDING THE DOWN EVENT
-    #                         f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
-    #                         f'const v1, {hex(600)}',
-    #                         f'const-wide v2, {hex(250)}',
-    #                         'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
-    #                         'const/4 v0, 0x1',
-    #                         'return v0',
+                            # SKIP REST IF WAKELOCK IS HELD
+                            f'iget-object v0, p0, {method.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
+                            'invoke-virtual {v0}, Landroid/os/PowerManager$WakeLock;->isHeld()Z',
+                            'move-result v1',
+                            'if-nez v1, :return_no_down_action',
 
-    #                         ':return_no_down_action',
-    #                         'const/4 v0, 0x0',
-    #                         'return v0',
-    #                     ]
-    #                 )
-    #             ))
+                            # WAKE UP AND ACQUIRE WAKELOCK
+                            'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
+                            'move-result-wide v1',
+                        ] + wake_up_from_power_key(method.parent) + [
+                            f'const-wide v1, {hex(2300)}',
+                            'invoke-virtual {v0, v1, v2}, Landroid/os/PowerManager$WakeLock;->acquire(J)V',
 
-    #     method.parent.items.append((
-    #         'method',
-    #         SmaliMethod(
-    #             '.method public forceHideKeyguard()V',
-    #             method.parent,
-    #             initial_instructions = [
-    #                 '.locals 3',
-    #                 f'iget-object v0, p0, {method.parent.class_name}->mKeyguardDelegate:Lcom/android/server/policy/keyguard/KeyguardServiceDelegate;',
-    #                 'if-eqz v0, :no_delegate',
-    #                 'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
-    #                 'move-result-wide v1',
-    #                 'invoke-virtual {v0, v1, v2}, Lcom/android/server/policy/keyguard/KeyguardServiceDelegate;->startKeyguardExitAnimation(J)V'
-    #                 ':no_delegate',
-    #                 'return-void',
-    #             ]
-    #         )
-    #     ))
+                            # COPY KEYEVENT
+                            'new-instance v0, Landroid/view/KeyEvent;',
+                            'invoke-direct {v0, p1}, Landroid/view/KeyEvent;-><init>(Landroid/view/KeyEvent;)V',
+                            f'iput-object v0, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
 
-    #     method.parent.items.append((
-    #         'method',
-    #         SmaliMethod(
-    #             '.method public sendPastKeyUpEvent()V',
-    #             method.parent,
-    #             initial_instructions = [
-    #                 '.locals 3',
-    #                 f'iget-object v1, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
-    #                 'if-eqz v1, :no_up_event',
-    #                 'invoke-static {}, Landroid/hardware/input/InputManager;->getInstance()Landroid/hardware/input/InputManager;',
-    #                 'move-result-object v0',
-    #                 'const/4 v2, 0x0',
-    #                 'invoke-virtual {v0, v1, v2}, Landroid/hardware/input/InputManager;->injectInputEvent(Landroid/view/InputEvent;I)Z',
-    #                 'const v0, 0x0',
-    #                 f'iput-object v0, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
-    #                 ':no_up_event',
-    #                 'return-void',
-    #             ]
-    #         )
-    #     ))
+                            # DELAY SENDING THE DOWN EVENT
+                            f'iget-object v0, p0, {method.parent.class_name}->mHandler:Landroid/os/Handler;',
+                            f'const v1, {hex(600)}',
+                            f'const-wide v2, {hex(250)}',
+                            'invoke-virtual {v0, v1, v2, v3}, Landroid/os/Handler;->sendEmptyMessageDelayed(IJ)Z',
+                            'const/4 v0, 0x1',
+                            'return v0',
 
-        # method.parent.items.append((
-        #     'method',
-        #     SmaliMethod(
-        #         '.method public sendPastKeyDownEvent()V',
-        #         method.parent,
-        #         initial_instructions = [
-        #             '.locals 3',
-        #             f'iget-object v1, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
-        #             'if-eqz v1, :no_down_event',
-        #             'invoke-static {}, Landroid/hardware/input/InputManager;->getInstance()Landroid/hardware/input/InputManager;',
-        #             'move-result-object v0',
-        #             'const/4 v2, 0x0',
-        #             'invoke-virtual {v0, v1, v2}, Landroid/hardware/input/InputManager;->injectInputEvent(Landroid/view/InputEvent;I)Z',
-        #             'const v0, 0x0',
-        #             f'iput-object v0, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
-        #             ':no_down_event',
-        #             'return-void',
-        #         ]
-        #     )
-        # ))
+                            ':return_no_down_action',
+                            'const/4 v0, 0x0',
+                            'return v0',
+                        ]
+                    )
+                ))
 
-        # method.parent.items.append((
-        #     'method',
-        #     SmaliMethod(
-        #         '.method public flipMaxBrightness(I)V',
-        #         method.parent,
-        #         initial_instructions = [
-        #             '.locals 3',
-        #             'const-string v2, "sys.linevibrator_touch"',
-        #             'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
-        #             'move-result-object v0',
-        #             ':try_number_type_start',
-        #             'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
-        #             'move-result v0',
-        #             ':try_number_type_end',
-        #             '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
-        #             'xor-int v0, v0, p1',
-        #             'if-ltz v0, :skip_flipping',
-        #             'const v1, 0x0',
-        #             'sub-int v0, v1, v0',
-        #             'new-instance v1, Ljava/lang/StringBuilder;',
-        #             'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
-        #             'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
-        #             'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
-        #             'move-result-object v1',
-        #             'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
-        #             ':skip_flipping',
-        #             'return-void',
-        #         ]
-        #     )
-        # ))
+        method.parent.items.append((
+            'method',
+            SmaliMethod(
+                '.method public forceHideKeyguard()V',
+                method.parent,
+                initial_instructions = [
+                    '.locals 3',
+                    f'iget-object v0, p0, {method.parent.class_name}->mKeyguardDelegate:Lcom/android/server/policy/keyguard/KeyguardServiceDelegate;',
+                    'if-eqz v0, :no_delegate',
+                    'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
+                    'move-result-wide v1',
+                    'invoke-virtual {v0, v1, v2}, Lcom/android/server/policy/keyguard/KeyguardServiceDelegate;->startKeyguardExitAnimation(J)V'
+                    ':no_delegate',
+                    'return-void',
+                ]
+            )
+        ))
 
-    # def patch_phoneWindowManagerInit(instruction):
-    #     registers = instruction.next.get_n_free_registers(2)
-    #     instruction.expand_after([
-    #         f'const {registers[0]}, 0x10000006',
-    #         f'const-string {registers[1]}, "Sys::VolumeWakeLock"',
-    #         f'invoke-virtual {{{instruction.registers[0]}, {registers[0]}, {registers[1]}}}, Landroid/os/PowerManager;->newWakeLock(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;',
-    #         f'move-result-object {registers[0]}',
-    #         f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
-    #         f'const {registers[0]}, 0x0',
-    #         f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
-    #         f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
-    #     ])
+        method.parent.items.append((
+            'method',
+            SmaliMethod(
+                '.method public sendPastKeyUpEvent()V',
+                method.parent,
+                initial_instructions = [
+                    '.locals 3',
+                    f'iget-object v1, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
+                    'if-eqz v1, :no_up_event',
+                ] + inject_input_event('v1') + [
+                    'const v0, 0x0',
+                    f'iput-object v0, p0, {method.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
+                    ':no_up_event',
+                    'return-void',
+                ]
+            )
+        ))
 
-    # def patch_windowManagerHandler(method):
-    #     method.first_instruction.get_n_free_registers(4)
-    #     method.first_instruction.expand_after([
-    #         'iget v0, p1, Landroid/os/Message;->what:I',
-    #         f'const v1, {hex(595)}',
-    #         'if-eq v0, v1, :handle_go_to_sleep',
-    #         f'const v1, {hex(596)}',
-    #         'if-eq v0, v1, :handle_fix_backlight',
-    #         f'const v1, {hex(600)}',
-    #         'if-eq v0, v1, :handle_down',
-    #         f'const v1, {hex(601)}',
-    #         'if-eq v0, v1, :handle_up',
-    #         'goto :handle_other_messages',
+        method.parent.items.append((
+            'method',
+            SmaliMethod(
+                '.method public sendPastKeyDownEvent()V',
+                method.parent,
+                initial_instructions = [
+                    '.locals 3',
+                    f'iget-object v1, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
+                    'if-eqz v1, :no_down_event',
+                ] + inject_input_event('v1') + [
+                    'const v0, 0x0',
+                    f'iput-object v0, p0, {method.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
+                    ':no_down_event',
+                    'return-void',
+                ]
+            )
+        ))
 
-    #         ':handle_down',
-    #         f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
-    #         f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->sendPastKeyDownEvent()V',
-    #         'return-void',
+        method.parent.items.append((
+            'method',
+            SmaliMethod(
+                '.method public flipMaxBrightness(I)V',
+                method.parent,
+                initial_instructions = [
+                    '.locals 3',
+                    'const-string v2, "sys.linevibrator_touch"',
+                    'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
+                    'move-result-object v0',
+                    ':try_number_type_start',
+                    'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
+                    'move-result v0',
+                    ':try_number_type_end',
+                    '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
+                    'xor-int v0, v0, p1',
+                    'if-ltz v0, :skip_flipping',
+                    'const v1, 0x0',
+                    'sub-int v0, v1, v0',
+                    'new-instance v1, Ljava/lang/StringBuilder;',
+                    'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
+                    'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
+                    'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
+                    'move-result-object v1',
+                    'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
+                    ':skip_flipping',
+                    'return-void',
+                ]
+            )
+        ))
 
-    #         ':handle_up',
-    #         f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
-    #         f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->sendPastKeyUpEvent()V',
-    #         'return-void',
+    def patch_phoneWindowManagerInit(instruction):
+        registers = instruction.next.get_n_free_registers(2)
+        instruction.expand_after([
+            f'const {registers[0]}, 0x10000006',
+            f'const-string {registers[1]}, "Sys::VolumeWakeLock"',
+            f'invoke-virtual {{{instruction.registers[0]}, {registers[0]}, {registers[1]}}}, Landroid/os/PowerManager;->newWakeLock(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;',
+            f'move-result-object {registers[0]}',
+            f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;',
+            f'const {registers[0]}, 0x0',
+            f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mLastDownKeyEvent:Landroid/view/KeyEvent;',
+            f'iput-object {registers[0]}, {instruction.registers[1]}, {instruction.parent.parent.class_name}->mLastUpKeyEvent:Landroid/view/KeyEvent;',
+        ])
 
-    #         ':handle_fix_backlight',
-    #         'const-string v2, "sys.linevibrator_touch"',
-    #         'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
-    #         'move-result-object v0',
-    #         ':try_number_type_start',
-    #         'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
-    #         'move-result v0',
-    #         ':try_number_type_end',
-    #         '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
-    #         'if-gez v0, :skip_flipping',
-    #         'const v1, 0x0',
-    #         'sub-int v0, v1, v0',
-    #         'new-instance v1, Ljava/lang/StringBuilder;',
-    #         'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
-    #         'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
-    #         'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
-    #         'move-result-object v1',
-    #         'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
-    #         ':skip_flipping',
-    #         'return-void',
+    def patch_windowManagerHandler(method):
+        method.first_instruction.get_n_free_registers(4)
+        method.first_instruction.expand_after([
+            'iget v0, p1, Landroid/os/Message;->what:I',
+            f'const v1, {hex(595)}',
+            'if-eq v0, v1, :handle_go_to_sleep',
+            f'const v1, {hex(596)}',
+            'if-eq v0, v1, :handle_fix_backlight',
+            f'const v1, {hex(600)}',
+            'if-eq v0, v1, :handle_down',
+            f'const v1, {hex(601)}',
+            'if-eq v0, v1, :handle_up',
+            'goto :handle_other_messages',
 
-    #         ':handle_go_to_sleep',
-    #         f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
-    #         f'iget-object v1, v0, {method.parent.class_name.split("$")[0]};->mPowerManager:Landroid/os/PowerManager;',
-    #         'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
-    #         'move-result-wide v2',
-    #         'invoke-virtual {v1, v2, v3}, Landroid/os/PowerManager;->goToSleep(J)V',
-    #         f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->forceHideKeyguard()V',
-    #         'return-void',
+            ':handle_down',
+            f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
+            f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->sendPastKeyDownEvent()V',
+            'return-void',
 
-    #         ':handle_other_messages',
-    #     ])
+            ':handle_up',
+            f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
+            f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->sendPastKeyUpEvent()V',
+            'return-void',
+
+            ':handle_fix_backlight',
+            'const-string v2, "sys.linevibrator_touch"',
+            'invoke-static {v2}, Landroid/os/SystemProperties;->get(Ljava/lang/String;)Ljava/lang/String;',
+            'move-result-object v0',
+            ':try_number_type_start',
+            'invoke-static {v0}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I',
+            'move-result v0',
+            ':try_number_type_end',
+            '.catchall {:try_number_type_start .. :try_number_type_end} :skip_flipping',
+            'if-gez v0, :skip_flipping',
+            'const v1, 0x0',
+            'sub-int v0, v1, v0',
+            'new-instance v1, Ljava/lang/StringBuilder;',
+            'invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V',
+            'invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;',
+            'invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;',
+            'move-result-object v1',
+            'invoke-static {v2, v1}, Landroid/os/SystemProperties;->set(Ljava/lang/String;Ljava/lang/String;)V',
+            ':skip_flipping',
+            'return-void',
+
+            ':handle_go_to_sleep',
+            f'iget-object v0, p0, {method.parent.class_name}->this$0:{method.parent.class_name.split("$")[0]};',
+            f'iget-object v1, v0, {method.parent.class_name.split("$")[0]};->mPowerManager:Landroid/os/PowerManager;',
+            'invoke-static {}, Landroid/os/SystemClock;->uptimeMillis()J',
+            'move-result-wide v2',
+            'invoke-virtual {v1, v2, v3}, Landroid/os/PowerManager;->goToSleep(J)V',
+            f'invoke-virtual {{v0}}, {method.parent.class_name.split("$")[0]};->forceHideKeyguard()V',
+            'return-void',
+
+            ':handle_other_messages',
+        ])
+
     JarPatcher(
         "d/system/framework/services.jar",
         [
-            # FilePatch(
-            #     file_patterns = [r"PhoneWindowManager\.smali"],
-            #     patches = [
-            #         InstructionPatch(
-            #             method = "interceptKeyBeforeQueueing",
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.FIELD_READ,
-            #                 field_name = Matcher.regex(r'm?[Hh]andle[Vv]olume[Kk]eys[Ii]n[Ww][Mm]'),
-            #                 data_type = "Z",
-            #             ),
-            #             action = lambda inst: inst.replace(f"const {inst.registers[0]}, 0x1")
-            #         ),
-            #         InstructionPatch(
-            #             method = MethodDetails(
-            #                 name = Matcher.regex('<?init>?')
-            #             ),
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.FIELD_WRITE,
-            #                 field_name = Matcher.regex(r'm?[Pp]ower[Mm]anager$'),
-            #                 data_type = "Landroid/os/PowerManager;",
-            #             ),
-            #             action = patch_phoneWindowManagerInit
-            #         ),
-            #         InstructionPatch(
-            #             method = "interceptKeyBeforeQueueing",
-            #             action = patch_interceptKeyBeforeQueueing
-            #         ),
-            #         InstructionPatch(
-            #             action = lambda file: file.smali_class.add_field(".field private mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;")
-            #         ),
-            #         InstructionPatch(
-            #             action = lambda file: file.smali_class.add_field(".field private mLastUpKeyEvent:Landroid/view/KeyEvent;")
-            #         ),
-            #         InstructionPatch(
-            #             action = lambda file: file.smali_class.add_field(".field private mLastDownKeyEvent:Landroid/view/KeyEvent;")
-            #         ),
-            #     ],
-            # ),
-            # FilePatch(
-            #     file_patterns = [r"PhoneWindowManager[a-zA-Z0-9\$]+Handler\.smali"],
-            #     patches = [
-            #         InstructionPatch(
-            #             method = "handleMessage",
-            #             action = patch_windowManagerHandler
-            #         ),
-            #     ],
-            # ),
+            *([
+            FilePatch(
+                file_patterns = [r"PhoneWindowManager\.smali"],
+                patches = [
+                    InstructionPatch(
+                        method = "interceptKeyBeforeQueueing",
+                        instruction = InstructionDetails(
+                            instruction_type = InstructionType.FIELD_READ,
+                            field_name = Matcher.regex(r'm?[Hh]andle[Vv]olume[Kk]eys[Ii]n[Ww][Mm]'),
+                            data_type = "Z",
+                        ),
+                        action = lambda inst: inst.replace(f"const {inst.registers[0]}, 0x1")
+                    ),
+                    InstructionPatch(
+                        method = MethodDetails(
+                            name = Matcher.regex('<?init>?')
+                        ),
+                        instruction = InstructionDetails(
+                            instruction_type = InstructionType.FIELD_WRITE,
+                            field_name = Matcher.regex(r'm?[Pp]ower[Mm]anager$'),
+                            data_type = "Landroid/os/PowerManager;",
+                        ),
+                        action = patch_phoneWindowManagerInit
+                    ),
+                    InstructionPatch(
+                        method = "interceptKeyBeforeQueueing",
+                        action = patch_interceptKeyBeforeQueueing
+                    ),
+                    InstructionPatch(
+                        action = lambda file: file.smali_class.add_field(".field private mVolumeWakeLock:Landroid/os/PowerManager$WakeLock;")
+                    ),
+                    InstructionPatch(
+                        action = lambda file: file.smali_class.add_field(".field private mLastUpKeyEvent:Landroid/view/KeyEvent;")
+                    ),
+                    InstructionPatch(
+                        action = lambda file: file.smali_class.add_field(".field private mLastDownKeyEvent:Landroid/view/KeyEvent;")
+                    ),
+                ],
+            ),
+            FilePatch(
+                file_patterns = [r"PhoneWindowManager[a-zA-Z0-9\$]+Handler\.smali"],
+                patches = [
+                    InstructionPatch(
+                        method = "handleMessage",
+                        action = patch_windowManagerHandler
+                    ),
+                ],
+            ),
+            ] if PATCH_VOLUME_WAKE else []),
             FilePatch(
                 file_patterns = [r"BatterySaverPolicy.*\.smali"],
                 patches = [
@@ -934,15 +1019,15 @@ def patch_services_jar():
                         ),
                         action = patch_updatePowerStateInternal,
                     ),
-                    # InstructionPatch(
-                    #     instruction = InstructionDetails(
-                    #         instruction_type = InstructionType.METHOD_INVOKE,
-                    #         return_type = "V",
-                    #         method = "end",
-                    #         class_name = Matcher.regex(r".*ObjectAnimator;?"),
-                    #     ),
-                    #     action = lambda inst: inst.prev_known().field_name == 'mColorFadeOffAnimator' and setattr(inst, 'method', 'start')
-                    # ),
+                    *([InstructionPatch(
+                        instruction = InstructionDetails(
+                            instruction_type = InstructionType.METHOD_INVOKE,
+                            return_type = "V",
+                            method = "end",
+                            class_name = Matcher.regex(r".*ObjectAnimator;?"),
+                        ),
+                        action = lambda inst: inst.prev_known().field_name == 'mColorFadeOffAnimator' and setattr(inst, 'method', 'start')
+                    )] if PATCH_COLOR_FADE_OFF_ANIMATOR else []),
                     InstructionPatch(
                         instruction = InstructionDetails(
                             instruction_type = InstructionType.METHOD_INVOKE,
@@ -1012,7 +1097,15 @@ def patch_services_jar():
                             type = "F",
                             value = Matcher.regex(r"\d+\.\d+f"),
                         ),
-                        action = lambda field: setattr(field, 'value', f'{float(str(field.value)[:-1])**2.0+0.3:.1f}f')
+                        action = lambda field: setattr(field, 'value', f'{float(str(field.value)[:-1])**2.0+VIBRATION_SCALE_BOOST:.1f}f')
+                    ),
+                    InstructionPatch(
+                        method = "scaleLevelToScaleFactor",
+                        action = patch_scaleLevelToScaleFactor,
+                    ),
+                    InstructionPatch(
+                        method = "tempScaleLevelToScaleFactor",
+                        action = lambda method: setattr(method, 'name', 'scaleLevelToScaleFactor'),
                     ),
                 ]
             ),
@@ -1060,6 +1153,11 @@ def patch_services_jar():
                         action = patch_SetBrightness
                     ),
                     InstructionPatch(
+                        # setAmbientLux asks HysteresisLevels for thresholds in lux, which must not be
+                        # mirrored like a 0..1 brightness: 1 - (1 - lux) pinned the darkening threshold
+                        # at 1 lux, so after bright light the frontlight stayed off until the screen
+                        # was turned off and on.
+                        method = MethodDetails(name = Matcher.regex(r"(?!setAmbientLux$)")),
                         instruction = InstructionDetails(
                             InstructionType.METHOD_INVOKE,
                             method = Matcher.regex(r"get.*Threshold.*"),
@@ -1074,82 +1172,6 @@ def patch_services_jar():
         "../magisk_module/system/framework/services.jar"
     ).patch(api = 29)
 
-def patch_generateLayout(instruction):
-    # registers = instruction.prev.get_n_free_registers(2)
-    logging.info(f"patch_generateLayout... {instruction.prev.registers}")
-    instruction.prev.expand_before([
-        f"const/16 v7, 0xFFFFFFFF",
-        # f"move-object/from16 v1, p0",
-        f"iput v7, v0, Lcom/android/internal/policy/PhoneWindow;->mNavigationBarColor:I",
-        f"iput v7, v0, Lcom/android/internal/policy/PhoneWindow;->mStatusBarColor:I",
-        f"const/16 v7, -1",
-        f"iput v7, v0, Lcom/android/internal/policy/PhoneWindow;->mNavigationBarDividerColor:I",
-        f'invoke-virtual/range {{p1 .. p1}}, Lcom/android/internal/policy/DecorView;->getSystemUiVisibility()I',
-        f'move-result v7',
-        f"const/16 v8, 0x2000",
-        f'or-int/2addr v7, v8',
-        f"const/16 v8, 0x10",
-        f'or-int/2addr v7, v8',
-        f'move-object/from16 v8, p1',
-        f'invoke-virtual {{v8, v7}}, Lcom/android/internal/policy/DecorView;->setSystemUiVisibility(I)V',
-        f'invoke-virtual/range {{p1 .. p1}}, Lcom/android/internal/policy/DecorView;->getWindowInsetsController()Landroid/view/WindowInsetsController;',
-        f'move-result-object v8',
-        f"const/16 v7, 0x18",
-        f'invoke-interface {{v8, v7, v7}}, Landroid/view/WindowInsetsController;->setSystemBarsAppearance(II)V',
-      
-    ])
-def patch_framework_jar():
-    
-    JarPatcher(
-        "d/system/framework/framework.jar",
-        [
-            # FilePatch(
-            #     file_patterns = [r"PhoneWindow\.smali"],
-            #     patches = [
-            #         InstructionPatch(
-            #             method = "generateLayout",
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.FIELD_WRITE,
-            #                 field_name = 'dimAmount',
-            #             ),
-            #             action = lambda instruction: instruction.insert_before(f'const/4 {instruction.registers[0]}, 0'),
-            #         ),
-            #         InstructionPatch(
-            #             method = "generateLayout",
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.METHOD_INVOKE,
-            #                 method = 'setBlurBehindRadius',
-            #             ),
-            #             action = lambda instruction: instruction.insert_before(f'const/4 {instruction.registers[0]}, 0'),
-            #         ),
-            #         InstructionPatch(
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.FIELD_WRITE,
-            #                 field_name = Matcher.regex(r"mNavigationBarColor|mStatusBarColor"),
-            #             ),
-            #             action = lambda instruction: instruction.insert_before(f'const/16 {instruction.registers[0]}, 0xFFFFFFFF'),
-            #         ),
-            #         InstructionPatch(
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.FIELD_WRITE,
-            #                 field_name = Matcher.regex(r"mNavigationBarDividerColor"),
-            #             ),
-            #             action = lambda instruction: instruction.insert_before(f'const {instruction.registers[0]}, -1'),
-            #         ),
-            #         InstructionPatch(
-            #             method = "generateLayout",
-            #             instruction = InstructionDetails(
-            #                 instruction_type = InstructionType.METHOD_INVOKE,
-            #                 method = "startChanging",
-            #             ),
-            #             action = patch_generateLayout
-            #         ),
-            #     ]
-            # )
-        ],
-        "../magisk_module/system/framework/framework.jar"
-    ).patch(api = 34)
-
 def patch_systemui():
     values_per_scrim_enum = {
         "AOD": {
@@ -1163,6 +1185,43 @@ def patch_systemui():
         },
     }
     scrim_enum_triples = list((key1, key2, value) for key1, nested_dict in values_per_scrim_enum.items() for key2, value in nested_dict.items())
+
+    def force_scrim_value(smali_class, key, value):
+        smali_class.for_instruction(
+            InstructionDetails(
+              instruction_type = InstructionType.FIELD_WRITE,
+              field_name = key,
+            ),
+            lambda nested_insr: nested_insr.insert_before(f"const{nested_insr.modifier} {nested_insr.registers[0]}, {value}")
+        )
+
+    def find_smali_file(file_name):
+        for root, _, files in os.walk("."):
+            if file_name in files:
+                return os.path.join(root, file_name)
+        return None
+
+    def patch_ScrimStatesNamedByBaseConstructor():
+        base_path = find_smali_file("ScrimState.smali")
+        if base_path is None:
+            return
+        with open(base_path, "r") as file:
+            base_smali = file.read()
+        named_subclasses = re.findall(
+            r'new-instance (v\d+), L[\w/]+/(ScrimState\$\d+);'
+            r'(?:(?!new-instance).)*?const-string v\d+, "(\w+)"'
+            r'(?:(?!new-instance).)*?invoke-direct \{\1, [^}]*\}, L[\w/]+/ScrimState;-><init>\(Ljava/lang/String;I\)V',
+            base_smali,
+            re.DOTALL,
+        )
+        for _, subclass, enum in named_subclasses:
+            if enum not in values_per_scrim_enum:
+                continue
+            subclass_file = SmaliFile(os.path.join(os.path.dirname(base_path), f"{subclass}.smali"))
+            for key, value in values_per_scrim_enum[enum].items():
+                force_scrim_value(subclass_file.smali_class, key, value)
+            subclass_file.save_file()
+
     wallpaper_flag_count = 0
     def patch_WallpaperFlags(instruction):
         nonlocal wallpaper_flag_count
@@ -1254,6 +1313,21 @@ def patch_systemui():
     JarPatcher(
         "d/system/system_ext/priv-app/SystemUI/SystemUI.apk",
         [
+            # The stacked dual-SIM icon draws its empty signal bars in code at 30% alpha, which e-ink dithers
+            # into grey speckles; they go transparent. The single-SIM icon uses the SettingsLib drawables
+            # that a9-eink-statusbar-icons.apk replaces.
+            FilePatch(
+                file_patterns = [r"StackedMobileIconKt\.smali"],
+                patches = [
+                    InstructionPatch(
+                        instruction = InstructionDetails(
+                            instruction_type = InstructionType.CONSTANT,
+                            constant_value = Matcher.regex(r"0x3e99999a\b"),
+                        ),
+                        action = lambda instruction: instruction.replace(f'const {instruction.registers[0]}, 0x0'),
+                    ),
+                ],
+            ),
             FilePatch(
                 file_patterns = [r"Doze(Sensors|Triggers).*\.smali"],
                 patches = [
@@ -1307,7 +1381,6 @@ def patch_systemui():
                     ),
                 ],
             ),
-            # animation while turning the screen off when unlocked
             FilePatch(
                 file_patterns = [r"UnlockedScreenOffAnimationController.*\.smali"],
                 patches = [
@@ -1401,16 +1474,11 @@ def patch_systemui():
                           instruction_type = InstructionType.CONSTANT,
                           constant_value = Matcher.regex(rf'"?{enum}"?'),
                         ),
-                        action = lambda inst, key=key, value=value: inst.parent.parent.for_instruction(
-                            InstructionDetails(
-                              instruction_type = InstructionType.FIELD_WRITE,
-                              field_name = key,
-                            ),
-                            lambda nested_insr, value=value: nested_insr.insert_before(f"const{nested_insr.modifier} {nested_insr.registers[0]}, {value}")
-                        )
+                        action = lambda inst, key=key, value=value: force_scrim_value(inst.parent.parent, key, value)
                     ) for (enum, key, value) in scrim_enum_triples
                 )
             ),
+            FunctionPatch(action = patch_ScrimStatesNamedByBaseConstructor),
             FilePatch(
                 file_patterns = [
                     r".*[Ww]allpaper.*\.smali",
@@ -1430,7 +1498,6 @@ def patch_systemui():
                     ),
                 ],
             ),
-            # seems to be for AOD
             FilePatch(
                 file_patterns = [r".*KeyguardViewMediator.*\.smali"],
                 patches = [
@@ -1451,10 +1518,11 @@ def patch_systemui():
                     )
                 ]
             ),
-            FunctionPatch(action=patch_SystemUIRes)
+            FunctionPatch(action=patch_SystemUIRes),
         ],
         "../magisk_module/system/system_ext/priv-app/SystemUI/SystemUI.apk"
-    ).patch(install = ["d/system/system_ext/priv-app/SystemUI/SystemUI.apk"], sign = True, use_res = True, api = 29)
+    ).patch(install = ["d/system/framework/framework-res.apk", "d/system/system_ext/priv-app/SystemUI/SystemUI.apk"],
+            sign = True, use_res = True, api = 29)
 
 def patch_SystemUIRes():
     with open('res/values/styles.xml', 'r') as f:
@@ -1497,6 +1565,19 @@ def patch_AddTintToCall():
 
     with open('res/layout/swipe_up_down_method.xml', 'w') as file:
         ET.ElementTree(content_xml).write(file, encoding="unicode", xml_declaration=True)
+
+
+def patch_CallUI():
+    JarPatcher(
+        "d/system/product/priv-app/Dialer/Dialer.apk",
+        [
+            FunctionPatch(action=patch_AddTintToCall)
+        ],
+        "../magisk_module/system/product/priv-app/Dialer/Dialer.apk"
+    # Without the image's own framework apktool decodes against its bundled one, whose resource
+    # ids differ: styles then point at unrelated private strings and the rebuild fails.
+    ).patch(install = ["d/system/framework/framework-res.apk"], sign = True, use_res = True,
+            use_src = False, api = 29)
 
 def patch_MessagingLightActionBar():
     # namespaces = {
@@ -1551,16 +1632,6 @@ def patch_MessagingLightActionBar():
     with open('res/drawable/message_bubble_outgoing_no_arrow.xml', 'w') as file:
         file.write(drawable_xml)
 
-def patch_CallUI():
-    JarPatcher(
-        "d/system/product/priv-app/Dialer/Dialer.apk",
-        [
-            FunctionPatch(action=patch_AddTintToCall)
-        ],
-        "../magisk_module/system/product/priv-app/Dialer/Dialer.apk"
-    ).patch(sign = True, use_res = True, use_src = False, api = 29)
-
-
 def patch_Messaging():
     JarPatcher(
         "d/system/product/app/messaging/messaging.apk",
@@ -1568,7 +1639,8 @@ def patch_Messaging():
             FunctionPatch(action=patch_MessagingLightActionBar)
         ],
         "../magisk_module/system/product/app/messaging/messaging.apk"
-    ).patch(sign = True, use_res = True, use_src = False, api = 29)
+    ).patch(install = ["d/system/framework/framework-res.apk"], sign = True, use_res = True,
+            use_src = False, api = 29)
 
 def update_build_prop():
     properties = {
@@ -1594,11 +1666,24 @@ def update_build_prop():
         "debug.sf.nobootanimation": "1",
         "persist.sys.rotation.animation": "0",
         "sys.disable_ext_animation": "1",
+        "ro.vendor.line.vibrator": "true",
         # Recent apps
         "ro.recents.grid": "true",
-
-        ###ADD 20220325 ZJH for line vibrator
-        "ro.vendor.line.vibrator": "true"
+        # The GSI leaves it unset, so a fresh install allows only 2G/3G. 9 is LTE/GSM/WCDMA, one per SIM slot.
+        "ro.telephony.default_network": "9,9",
+        # Carrier configs in the GSI mark VoLTE unavailable for carriers like Tele2 Russia, so calls fell back
+        # to 3G, and nothing at all where 3G is shut down. The stock IMS service handles VoLTE; this makes it
+        # available and shows the VoLTE switch in the SIM settings, which turns it off per user.
+        "persist.dbg.volte_avail_ovr": "1",
+        # Treble Settings audio toggles the A9 needs (Qualcomm and Misc pages), on from the first boot: with the
+        # stock audio policy, VoIP apps switched to the earpiece play stereo into the mono path and sound fast and
+        # high-pitched. The switches in Treble Settings still show off: the app keeps its own preferences.
+        "persist.sys.phh.caf.audio_policy": "1",
+        "persist.sys.phh.disable_stereo_voip": "true",
+        "persist.sys.overlay.devinputjack": "true",
+        # The stock audio HAL routes wired headphones through the ESS ES9218 Hi-Fi DAC only when this is set; on the
+        # stock firmware the Hisense music player set it, and the GSI does not ship that player.
+        "persist.vendor.hmct.hifi_on": "1",
     }
     logging.info("Updating build.prop...")
     with open("d/system/build.prop", "r") as file:
@@ -1616,27 +1701,116 @@ def update_build_prop():
             if key not in set([line.split("=")[0] for line in lines]):
                 file.write(f"{key}={value}\n")
 
-def install_apktool_framework():
-    """Register the image's own framework-res.apk as apktool framework 1.
+# Android 16 init rejects "$(" inside rc commands as deprecated property syntax,
+# so the accessibility shell logic has to live in a script instead of `sh -c`.
+ENABLE_ACCESSIBILITY_SCRIPT = "/system/bin/a9-enable-accessibility.sh"
 
-    Without this apktool falls back to the AOSP framework bundled in its jar, which maps the
-    framework resource IDs used by system apps to the names of a different platform version.
-    Resources that are private on the real platform then get written out as plain "@android:"
-    references instead of "@*android:", and aapt2 refuses to link them when rebuilding, e.g.
-    "resource android:color/accessibility_feature_background is private".
-    """
-    framework_res = "d/system/framework/framework-res.apk"
-    if not os.path.isfile(framework_res):
-        logging.warning(
-            f"{framework_res} not found. apktool will fall back to its bundled framework, "
-            "which usually breaks rebuilding system apps."
+def install_enable_accessibility_script():
+    script_path = f"d{ENABLE_ACCESSIBILITY_SCRIPT}"
+    with open(script_path, "w") as file:
+        file.write(
+            '#!/system/bin/sh\n'
+            'new_service=com.lmqr.ha9_comp_service/.A9AccessibilityService\n'
+            'existing=$(/system/bin/settings get secure enabled_accessibility_services)\n'
+            'case "$existing" in\n'
+            '    *"$new_service"*) exit 0 ;;\n'
+            '    ""|null) updated=$new_service ;;\n'
+            '    *) updated="$existing:$new_service" ;;\n'
+            'esac\n'
+            '/system/bin/settings put secure enabled_accessibility_services "$updated"\n'
         )
+    os.chmod(script_path, 0o755)
+    subprocess.run(["chown", "root:2000", script_path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", script_path])
+
+# Qualcomm IMS (org.codeaurora.ims) taken from the Hisense A9 stock firmware, laid out as system_ext/... and
+# product/... It is proprietary, so it is not in git; without it the GSI cannot send or receive SMS on LTE,
+# because the A9 modem registers with IMS by itself there and Android then sends every SMS over IMS.
+STOCK_IMS_DIR = "../stock_ims"
+
+# The GSI policy does not let the app reach the vendor IImsRadio HAL. These three were enough on the phone;
+# reads of vendor_ims_prop and vendor_radio_prop stay denied without harm.
+STOCK_IMS_SEPOLICY = (
+    "(allow platform_app hal_telephony_hwservice (hwservice_manager (find)))\n"
+    "(allow platform_app hal_telephony_server (binder (call transfer)))\n"
+    "(allow hal_telephony_server platform_app (binder (call transfer)))\n"
+)
+
+# Without an IMS APN the modem never registers. Only Tele2 Russia (250 20) is tested.
+STOCK_IMS_APN = (
+    '    <apn mcc="250" mnc="20" carrier="TELE2 IMS" apn="ims" carrier_id="1028" type="ims" '
+    'protocol="IPV4V6" roaming_protocol="IPV6" modem_cognitive="true" />\n'
+)
+
+# While VoLTE is off Android leaves IMS off, and SMS over IMS needs it on. Enabled 20 s after boot as tested.
+STOCK_IMS_RC = (
+    "on property:sys.boot_completed=1\n"
+    "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c "
+    "\"sleep 20; /system/bin/cmd phone ims enable -s 0; /system/bin/cmd phone ims enable -s 1\"\n"
+)
+
+def make_system_dir(path, secontext = "u:object_r:system_file:s0"):
+    if not os.path.isdir(path):
+        os.mkdir(path, 0o755)
+        subprocess.run(["chown", "root:root", path])
+        subprocess.run(["setfattr", "-n", "security.selinux", "-v", secontext, path])
+
+def stock_ims_secontext(path):
+    if os.path.basename(os.path.dirname(path)) in ("lib", "lib64"):
+        return "u:object_r:system_lib_file:s0"
+    return "u:object_r:system_file:s0"
+
+def install_stock_ims():
+    if not os.path.isdir(STOCK_IMS_DIR):
+        logging.warning(f"{STOCK_IMS_DIR} doesn't exist: skipping IMS, SMS won't work on LTE.")
         return
-    logging.info("Installing framework-res.apk as the apktool framework...")
-    run_command(f"apktool --frame-path ~/.local/share/apktool if {framework_res}")
+    logging.info("Installing stock IMS...")
+    for root, dirs, files in os.walk(STOCK_IMS_DIR):
+        target_root = os.path.join("d/system", os.path.relpath(root, STOCK_IMS_DIR))
+        for name in dirs:
+            target = os.path.join(target_root, name)
+            make_system_dir(target, stock_ims_secontext(os.path.join(target, "x")))
+        for name in files:
+            target = os.path.join(target_root, name)
+            replace_file(target, src = os.path.join(root, name), secontext = stock_ims_secontext(target))
+
+    with open("d/system/system_ext/etc/selinux/system_ext_sepolicy.cil", "a") as file:
+        file.write(STOCK_IMS_SEPOLICY)
+
+    apns_path = "d/system/product/etc/apns-conf.xml"
+    with open(apns_path, "r") as file:
+        apns = file.read()
+    if 'apn="ims" carrier_id="1028"' not in apns:
+        with open(apns_path, "w") as file:
+            file.write(apns.replace("</apns>", STOCK_IMS_APN + "</apns>"))
+
+    rc_path = "d/system/etc/init/a9_stock_ims.rc"
+    with open(rc_path, "w") as file:
+        file.write(STOCK_IMS_RC)
+    os.chmod(rc_path, 0o644)
+    subprocess.run(["chown", "root:root", rc_path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", rc_path])
+
+# The kernel starts with USB OTG disabled on every boot; the stock firmware let a Hisense system app
+# turn it on, and a GSI has no such app.
+ENABLE_OTG_ENTRY = "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c \"echo 0 > /sys/debug_control/type_c_disable_otg\"\n"
+
+# `cmd phone ...` run as phhsu_daemon does its work, then never exits: the phone process is denied the
+# binder call that returns the result. Hit by `cmd phone ims enable` at boot and `svc data` in the daemon.
+PHHSU_DAEMON_SEPOLICY = "(allow radio phhsu_daemon (binder (call transfer)))\n"
+
+def allow_phone_to_answer_phhsu_daemon():
+    policy_path = "d/system/system_ext/etc/selinux/system_ext_sepolicy.cil"
+    with open(policy_path, "r") as file:
+        policy = file.read()
+    if PHHSU_DAEMON_SEPOLICY not in policy:
+        with open(policy_path, "a") as file:
+            file.write(PHHSU_DAEMON_SEPOLICY)
 
 def update_vndk_rc():
     logging.info("Updating vndk init script...")
+    install_enable_accessibility_script()
+    allow_phone_to_answer_phhsu_daemon()
     vndk_rc_path = "d/system/etc/init/vndk.rc"
     with open(vndk_rc_path, "r") as file:
         lines = file.readlines()
@@ -1645,7 +1819,7 @@ def update_vndk_rc():
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/cmd overlay enable me.phh.treble.overlay.misc.aod_systemui\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/service call SurfaceFlinger 1008 i32 1\n",
         "    start a9_eink_server\n",
-        "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c 'existing=$(/system/bin/settings get secure enabled_accessibility_services); new_service=\"com.lmqr.ha9_comp_service/.A9AccessibilityService\"; if ! echo \"$existing\" | /system/bin/grep -q -F \"$new_service\"; then if [ -n \"$existing\" ]; then updated=\"$existing:$new_service\"; else updated=\"$new_service\"; fi; /system/bin/settings put secure enabled_accessibility_services \"$updated\"; fi'\n",
+        f"    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh {ENABLE_ACCESSIBILITY_SCRIPT}\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/appops set com.lmqr.ha9_comp_service SYSTEM_ALERT_WINDOW allow\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/chmod 444 /sys/class/leds/aw99703-bl-1/brightness\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/chmod 444 /sys/class/leds/aw99703-bl-2/brightness\n",
@@ -1661,7 +1835,7 @@ def update_vndk_rc():
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/chcon u:object_r:sysfs_leds:s0 /sys/class/backlight/ktd3137-bl-4/brightness\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c \"if [ ! -f /data/local/tmp/reset_carriers_done ]; then /system/bin/touch /data/local/tmp/reset_carriers_done; /system/bin/content delete --uri content://telephony/carriers/restore; fi\"\n",
         "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c \"if [ ! -f /data/local/tmp/disable_ambient_display ]; then /system/bin/touch /data/local/tmp/disable_ambient_display; /system/bin/settings put secure doze_enabled 0; fi\"\n",
-        "    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh -c \"echo 0 > /sys/debug_control/type_c_disable_otg\"\n"
+        ENABLE_OTG_ENTRY,
     ]
 
     found_boot_completed = False
@@ -1678,7 +1852,6 @@ def update_vndk_rc():
                     if entry not in lines:
                         file.write(entry)
 
- 
         if not any("on property:sys.linevibrator_open=*" in line for line in lines):
             file.write("\non property:sys.linevibrator_open=*\n")
             file.write("    write /sys/class/backlight/ktd3137-bl-3/brightness ${sys.linevibrator_open}\n")
@@ -1689,8 +1862,164 @@ def update_vndk_rc():
             file.write("    write /sys/class/backlight/ktd3137-bl-4/brightness ${sys.linevibrator_short}\n")
             file.write("    write /sys/class/backlight/aw99703-bl-2/brightness ${sys.linevibrator_short}\n\n")
 
-def main():
+INK_KEYBOARD_APK = "../InkKeyboard.apk"
+INK_APPS_DIR = "../ink_apps"
+# Each app from AndreyGladkov/ink-phone, as ink_apps/<name>.apk, with the stock apps it takes the place of.
+INK_APPS = {
+    "InkLauncher": [],
+    "InkPhone": ["d/system/product/priv-app/Dialer"],
+    "InkMessages": ["d/system/product/app/messaging"],
+    "InkClock": ["d/system/product/app/DeskClock"],
+    "InkCalculator": ["d/system/product/app/ExactCalculator"],
+    "InkCalendar": ["d/system/product/app/Etar"],
+    "InkGallery": ["d/system/product/app/Glimpse", "d/system/product/app/Gallery2"],
+}
+# Apps installed into priv-app, with the privileged permissions they request: Android refuses to boot
+# with a privileged app whose privileged permissions are not listed. Ink Launcher must be privileged for
+# Android to keep the priority of its home filter, which makes it the default over Trebuchet.
+INK_PRIVILEGED_APPS = {
+    "InkLauncher": ("io.github.andreygladkov.inklauncher", ["android.permission.PACKAGE_USAGE_STATS"]),
+}
+# Runtime permissions Android grants to these system apps on first boot, which the user can still revoke.
+INK_DEFAULT_PERMISSIONS = {
+    "io.github.andreygladkov.inkgallery": ["android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO"],
+    "io.github.andreygladkov.inkclock": ["android.permission.POST_NOTIFICATIONS"],
+    "io.github.andreygladkov.inkcalendar": ["android.permission.READ_CALENDAR", "android.permission.WRITE_CALENDAR",
+                                            "android.permission.POST_NOTIFICATIONS"],
+}
+# Apps the user may uninstall. Android cannot uninstall an app in /system, so these are installed
+# into /data on boot, each once: one the user uninstalled stays uninstalled after an update. Default
+# permissions apply only to system apps, so these get theirs granted right after the install.
+INK_PRELOAD_APPS = {
+    "InkWeather": ("io.github.andreygladkov.inkweather", []),
+    "InkTasks": ("io.github.andreygladkov.inktasks", ["android.permission.POST_NOTIFICATIONS"]),
+}
+INK_PRELOAD_DIR = "/system/etc/ink-preload"
+INK_PRELOAD_SCRIPT = "/system/bin/a9-ink-preload.sh"
 
+def install_system_app(name, apk, replaces, privileged = False):
+    for stock_dir in replaces:
+        shutil.rmtree(stock_dir, ignore_errors = True)
+        for overlay in glob.glob(f"d/system/product/overlay/{os.path.basename(stock_dir)}__*.apk"):
+            os.remove(overlay)
+
+    app_dir = f"d/system/product/{'priv-app' if privileged else 'app'}/{name}"
+    lib_dir = os.path.join(app_dir, "lib", "arm64")
+    make_system_dir(app_dir)
+    replace_file(os.path.join(app_dir, f"{name}.apk"), src = apk)
+
+    # APKs keep their native libraries compressed, and Android extracts them only for apps
+    # installed into /data, so a copy in /system needs them unpacked next to it.
+    with zipfile.ZipFile(apk) as archive:
+        libs = [entry for entry in archive.namelist()
+                if entry.startswith("lib/arm64-v8a/") and entry.endswith(".so")]
+        if not libs:
+            return
+        for path in (os.path.dirname(lib_dir), lib_dir):
+            make_system_dir(path)
+        extracted_dir = f"{name}-libs"
+        os.makedirs(extracted_dir, exist_ok = True)
+        for entry in libs:
+            extracted = os.path.join(extracted_dir, os.path.basename(entry))
+            with archive.open(entry) as src, open(extracted, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            replace_file(os.path.join(lib_dir, os.path.basename(entry)), src = extracted)
+        shutil.rmtree(extracted_dir)
+
+def install_ink_keyboard():
+    if not os.path.isfile(INK_KEYBOARD_APK):
+        logging.warning(f"{INK_KEYBOARD_APK} doesn't exist: keeping the AOSP keyboard.")
+        return
+    logging.info("Replacing the AOSP keyboard with Ink Keyboard...")
+    install_system_app("InkKeyboard", INK_KEYBOARD_APK, ["d/system/product/app/LatinIME"])
+
+def install_ink_apps():
+    missing = [name for name in [*INK_APPS, *INK_PRELOAD_APPS]
+               if not os.path.isfile(os.path.join(INK_APPS_DIR, f"{name}.apk"))]
+    if missing:
+        logging.warning(f"{INK_APPS_DIR} lacks {', '.join(missing)}: keeping the stock apps.")
+        return
+    logging.info("Replacing the stock apps with the Ink apps...")
+    for name, replaces in INK_APPS.items():
+        install_system_app(name, os.path.join(INK_APPS_DIR, f"{name}.apk"), replaces,
+                           privileged = name in INK_PRIVILEGED_APPS)
+    for package, permissions in INK_PRIVILEGED_APPS.values():
+        allow_privileged_permissions(package, permissions)
+    grant_default_permissions()
+    replace_file("d/system/product/overlay/a9-eink-ink-apps.apk")
+    replace_file("d/system/product/overlay/a9-eink-ink-launcher.apk")
+    replace_file("d/system/product/overlay/a9-eink-ink-telecom.apk")
+    install_ink_preload_apps()
+
+def allow_privileged_permissions(package, permissions):
+    path = f"d/system/product/etc/permissions/privapp-permissions-{package}.xml"
+    make_system_dir(os.path.dirname(path))
+    with open(path, "w") as file:
+        file.write(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<permissions>\n'
+            f'    <privapp-permissions package="{package}">\n'
+            + "".join(f'        <permission name="{permission}" />\n' for permission in permissions) +
+            '    </privapp-permissions>\n'
+            '</permissions>\n'
+        )
+    os.chmod(path, 0o644)
+    subprocess.run(["chown", "root:root", path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", path])
+
+def grant_default_permissions():
+    path = "d/system/product/etc/default-permissions/default-permissions-ink.xml"
+    make_system_dir(os.path.dirname(path))
+    with open(path, "w") as file:
+        file.write('<?xml version="1.0" encoding="utf-8"?>\n<exceptions>\n')
+        for package, permissions in INK_DEFAULT_PERMISSIONS.items():
+            file.write(f'    <exception package="{package}">\n')
+            file.writelines(f'        <permission name="{permission}" fixed="false" />\n' for permission in permissions)
+            file.write('    </exception>\n')
+        file.write('</exceptions>\n')
+    os.chmod(path, 0o644)
+    subprocess.run(["chown", "root:root", path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", path])
+
+def install_ink_preload_apps():
+    make_system_dir(f"d{INK_PRELOAD_DIR}")
+    for name in INK_PRELOAD_APPS:
+        replace_file(f"d{INK_PRELOAD_DIR}/{name}.apk", src = os.path.join(INK_APPS_DIR, f"{name}.apk"))
+
+    script_path = f"d{INK_PRELOAD_SCRIPT}"
+    with open(script_path, "w") as file:
+        file.write(
+            '#!/system/bin/sh\n'
+            # pm install fails while the user's storage is still locked behind the PIN
+            'until [ "$(getprop sys.user.0.ce_available)" = true ]; do sleep 10; done\n'
+        )
+        for name, (package, permissions) in INK_PRELOAD_APPS.items():
+            marker = f"persist.sys.ink.preloaded.{name}"
+            file.write(
+                f'if [ "$(getprop {marker})" != 1 ]; then\n'
+                f'    if /system/bin/pm path {package} >/dev/null 2>&1; then\n'
+                f'        setprop {marker} 1\n'
+                f'    elif /system/bin/pm install {INK_PRELOAD_DIR}/{name}.apk; then\n'
+                + "".join(f'        /system/bin/pm grant {package} {permission}\n' for permission in permissions) +
+                f'        setprop {marker} 1\n'
+                f'    fi\n'
+                f'fi\n'
+            )
+    os.chmod(script_path, 0o755)
+    subprocess.run(["chown", "root:2000", script_path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", script_path])
+
+    rc_path = "d/system/etc/init/a9_ink_preload.rc"
+    with open(rc_path, "w") as file:
+        file.write(
+            "on property:sys.boot_completed=1\n"
+            f"    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh {INK_PRELOAD_SCRIPT}\n"
+        )
+    os.chmod(rc_path, 0o644)
+    subprocess.run(["chown", "root:root", rc_path])
+    subprocess.run(["setfattr", "-n", "security.selinux", "-v", "u:object_r:system_file:s0", rc_path])
+
+def main():
     subprocess.run(['apktool', '--version'], check=True)
     if len(sys.argv) != 2:
         logging.error("Usage: sudo python patch_system_img.py [/path/to/system.img]")
@@ -1712,10 +2041,17 @@ def main():
     run_command('e2fsck -E unshare_blocks -y -f s-ab-raw.img')
 
     with MountImage('s-ab-raw.img', 'd'):
-        install_apktool_framework()
-        # patch_framework_jar()
-        replace_file("d/system/priv-app/TrebleApp/TrebleApp.apk")
+        platform_key_matches = gsi_signed_with_platform_key("d/system/framework/framework-res.apk")
+        if platform_key_matches:
+            replace_file("d/system/priv-app/TrebleApp/TrebleApp.apk")
+        else:
+            logging.warning(
+                "GSI is not signed with ../platform.x509.pem: skipping TrebleApp, SystemUI and Dialer, "
+                "because platform apps signed with another key make system_server abort on boot."
+            )
         replace_file("d/system/product/overlay/treble-overlay-Hisense-HLTE556N.apk")
+        replace_file("d/system/product/overlay/a9-eink-statusbar-icons.apk")
+        replace_file("d/system/product/overlay/a9-eink-battery-text.apk")
         replace_file("d/system/bin/a9_eink_server", perms = 0o755, owner = "root:2000", secontext = "u:object_r:phhsu_exec:s0")
         replace_file("d/system/priv-app/a9service.apk")
         replace_file("d/system/priv-app/org.fdroid.fdroid.privileged.apk")
@@ -1724,20 +2060,24 @@ def main():
         replace_file("d/system/app/F-Droid.apk")
         replace_file("d/system/app/ims-caf-u.apk")
         replace_file("d/system/etc/hosts")
+        install_ink_keyboard()
+        install_ink_apps()
         update_build_prop()
-        try:
-            patch_Messaging()
-            pass
-        except subprocess.CalledProcessError:
-            logging.warning('messaging app patching error, skipping.')
-        try:
-            patch_CallUI()
-            pass
-        except subprocess.CalledProcessError:
-            logging.warning('Dialer app patching error, skipping.')
-        patch_systemui()
+        if platform_key_matches:
+            if os.path.isdir("d/system/product/priv-app/Dialer"):
+                try:
+                    patch_CallUI()
+                except subprocess.CalledProcessError:
+                    logging.warning('Dialer app patching error, skipping.')
+            patch_systemui()
+        if os.path.isfile("d/system/product/app/messaging/messaging.apk"):
+            try:
+                patch_Messaging()
+            except subprocess.CalledProcessError:
+                logging.warning('messaging app patching error, skipping.')
         patch_services_jar()
         update_vndk_rc()
+        install_stock_ims()
 
     run_command("e2fsck -f -y s-ab-raw.img || true")
     run_command("resize2fs -M s-ab-raw.img")
