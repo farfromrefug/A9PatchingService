@@ -18,6 +18,7 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
 
 
     <application
@@ -27,7 +28,24 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/AppTheme">
+        android:forceQueryable="true"
+        android:theme="@style/AppTheme"
+        tools:targetApi="r">
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="Recolors text, icons and backgrounds for the A9 e-ink panel" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+
+        <provider
+            android:name=".colors.ColorSettingsProvider"
+            android:authorities="com.lmqr.ha9_comp_service.colors"
+            android:exported="true" />
+
         <activity
             android:name=".SettingsActivity"
             android:exported="true"

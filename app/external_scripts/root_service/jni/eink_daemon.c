@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -15,11 +16,14 @@
 #include <dirent.h>
 #include <limits.h>
 #include <poll.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
+#include <pthread.h>
+#include "network.h"
+#include "panel_activity.h"
+#include "touch_monitor.h"
 
 static const char* kTAG = "a9EinkService";
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, kTAG, __VA_ARGS__))
@@ -27,6 +31,11 @@ static const char* kTAG = "a9EinkService";
 
 #define SOCKET_NAME "0a9_eink_socket"
 #define BUFFER_SIZE 512
+#define SPEED_DISPLAY_MODE "521"
+/* Answered to "ver"; daemons without it answer nothing, so A9 Service hides what needs version 1. */
+#define DAEMON_VERSION "1"
+#define A9_SERVICE_DATA_DIR "/data/data/com.lmqr.ha9_comp_service"
+#define NETWORK_TIMEOUT_MS 10000
 
 /*
  * Double tap to wake.
@@ -68,6 +77,15 @@ int valid_number(const char *s) {
     while (*s)
         if (isdigit(*s++) == 0) return 0;
 
+    return 1;
+}
+
+static int valid_display_mode(const char *s) {
+    size_t len = strlen(s);
+    if (len == 0 || len > 7)
+        return 0;
+    while (*s)
+        if (isdigit(*s++) == 0) return 0;
     return 1;
 }
 
@@ -149,7 +167,7 @@ void epdCommitBitmap() {
 
 void writeToEpdDisplayMode(const char* value) {
     const char* filePath = "/sys/devices/platform/soc/soc:qcom,dsi-display-primary/epd_display_mode";
-    if(!valid_number(value)){
+    if(!valid_display_mode(value)){
         LOGE("Error writing to %s: Invalid Number\n", filePath);
         return;
     }
@@ -502,19 +520,182 @@ _Noreturn static void* doubleTapThread(void* arg) {
     }
 }
 
-void processCommand(const char* command) {
-    if (strcmp(command, "cm") == 0) {
+static pthread_mutex_t display_mode_lock = PTHREAD_MUTEX_INITIALIZER;
+static char app_display_mode[8];
+static int scroll_speed_enabled = 0;
+static int scroll_speed_active = 0;
+static int regional_clean_bits = 0;
+
+void setAppDisplayMode(const char* value) {
+    pthread_mutex_lock(&display_mode_lock);
+    snprintf(app_display_mode, sizeof(app_display_mode), "%s", value);
+    if (!scroll_speed_active)
+        writeToEpdDisplayMode(value);
+    pthread_mutex_unlock(&display_mode_lock);
+}
+
+/*
+ * The vendor composer redraws the changed pixels with a 37-70 frame bridge waveform (a visible
+ * flash) whenever the mode number changes. Our patched composer skips that bridge for values
+ * carrying this bit; the stock one never reads it. 0x100 and 0x400 are taken: the composer sets
+ * 0x100 itself and 0x400 selects 1-bit ordered dithering in Balanced and Smooth.
+ */
+#define DISPLAY_MODE_NO_TRANSITION 0x800
+/*
+ * Read only by the lookUpTable hook in the composer's libReadingModeEngine.so replacement: blocks
+ * drawn by Speed carrying 0x1000 are cleaned with GC16 (GL16 with 0x2000) after the scroll.
+ */
+#define DISPLAY_MODE_REGIONAL_CLEAN 0x1000
+#define DISPLAY_MODE_REGIONAL_CLEAN_GL16 0x2000
+
+static void writeDisplayModeWithoutTransition(const char* value, int extra_bits) {
+    char flagged[8];
+    snprintf(flagged, sizeof(flagged), "%d", atoi(value) | DISPLAY_MODE_NO_TRANSITION | extra_bits);
+    writeToEpdDisplayMode(flagged);
+}
+
+/* Returns 1 when the app's mode was written back and the composer now owes a bridge frame. */
+static int restoreAppDisplayModeLocked(void) {
+    if (!scroll_speed_active)
+        return 0;
+    scroll_speed_active = 0;
+    if (strcmp(app_display_mode, SPEED_DISPLAY_MODE) == 0)
+        return 0;
+    if (regional_clean_bits) {
+        /*
+         * No bridge: the repaint redraws the blocks Speed touched in the app's mode, and once
+         * frames stop coming the hook cleans only those blocks with GC16/GL16.
+         */
+        writeDisplayModeWithoutTransition(app_display_mode, 0);
+        return 1;
+    }
+    /* With the bridge the composer redraws only the pixels Speed left behind: the scroll area. */
+    writeToEpdDisplayMode(app_display_mode);
+    return 1;
+}
+
+/*
+ * The composer applies the bridge to the next frame only. After a scroll has settled no frame
+ * comes, so SurfaceFlinger repaints the unchanged screen (transaction 1004) to deliver one.
+ */
+static void requestRepaint(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/system/bin/service", "service", "call", "SurfaceFlinger", "1004", (char *)NULL);
+        LOGE("execl failed: %s", strerror(errno));
+        exit(EXIT_FAILURE);
+    } else if (pid < 0) {
+        LOGE("fork failed: %s", strerror(errno));
+    } else {
+        waitpid(pid, NULL, 0);
+    }
+}
+
+static void restoreAppDisplayMode(void) {
+    pthread_mutex_lock(&display_mode_lock);
+    int restored = restoreAppDisplayModeLocked();
+    pthread_mutex_unlock(&display_mode_lock);
+    if (restored)
+        requestRepaint();
+}
+
+static void onScrollStarted(void) {
+    pthread_mutex_lock(&display_mode_lock);
+    /* Until A9 Service has sent the app's mode there is nothing to return to after the scroll. */
+    if (scroll_speed_enabled && !scroll_speed_active && app_display_mode[0]) {
+        scroll_speed_active = 1;
+        if (strcmp(app_display_mode, SPEED_DISPLAY_MODE) != 0)
+            writeDisplayModeWithoutTransition(SPEED_DISPLAY_MODE, regional_clean_bits);
+    }
+    pthread_mutex_unlock(&display_mode_lock);
+}
+
+static void onScrollEnded(void) {
+    restoreAppDisplayMode();
+}
+
+void setScrollSpeedEnabled(int enabled) {
+    pthread_mutex_lock(&display_mode_lock);
+    scroll_speed_enabled = enabled;
+    pthread_mutex_unlock(&display_mode_lock);
+    if (!enabled)
+        restoreAppDisplayMode();
+}
+
+static void setRegionalClean(int variant) {
+    static const int bits[] = {
+        0,
+        DISPLAY_MODE_REGIONAL_CLEAN,
+        DISPLAY_MODE_REGIONAL_CLEAN | DISPLAY_MODE_REGIONAL_CLEAN_GL16,
+    };
+    pthread_mutex_lock(&display_mode_lock);
+    regional_clean_bits = bits[variant];
+    pthread_mutex_unlock(&display_mode_lock);
+}
+
+/* Looked up on every use: reinstalling A9 Service can give it another uid. */
+static uid_t a9ServiceUid(void) {
+    struct stat info;
+    if (stat(A9_SERVICE_DATA_DIR, &info) != 0)
+        return (uid_t) -1;
+    return info.st_uid;
+}
+
+static uid_t peerUid(int client_sockfd) {
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+    if (getsockopt(client_sockfd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0)
+        return (uid_t) -1;
+    return cred.uid;
+}
+
+static void runNetworkCommand(const char* command, const char* const* args, uid_t peer_uid) {
+    if (peer_uid == (uid_t) -1 || peer_uid != a9ServiceUid()) {
+        LOGE("Refused %s from uid %d", command, (int) peer_uid);
+        return;
+    }
+    int status = network_run(NETWORK_SVC, args, NETWORK_TIMEOUT_MS);
+    if (status != 0)
+        LOGE("svc for %s ended with %d", command, status);
+}
+
+static void answerVersion(int client_sockfd) {
+    const char reply[] = DAEMON_VERSION "\n";
+    if (write(client_sockfd, reply, sizeof(reply) - 1) < 0)
+        LOGE("Version reply failed: %s", strerror(errno));
+}
+
+void processCommand(const char* command, int client_sockfd, uid_t peer_uid) {
+    const char* const* network_args = network_svc_args(command);
+    if (network_args) {
+        runNetworkCommand(command, network_args, peer_uid);
+    } else if (strcmp(command, "ver") == 0) {
+        answerVersion(client_sockfd);
+    } else if (strcmp(command, "cm") == 0) {
         epdCommitBitmap();
     } else if (strcmp(command, "r") == 0) {
         epdForceClear();
     } else if (strcmp(command, "c") == 0) {
-        writeToEpdDisplayMode("515");
+        setAppDisplayMode("515");
     } else if (strcmp(command, "b") == 0) {
-        writeToEpdDisplayMode("513");
+        setAppDisplayMode("513");
     } else if (strcmp(command, "s") == 0) {
-        writeToEpdDisplayMode("518");
+        setAppDisplayMode("518");
     } else if (strcmp(command, "p") == 0) {
-        writeToEpdDisplayMode("521");
+        setAppDisplayMode(SPEED_DISPLAY_MODE);
+    } else if (strcmp(command, "tsc1") == 0) {
+        setScrollSpeedEnabled(1);
+    } else if (strcmp(command, "tsc0") == 0) {
+        setScrollSpeedEnabled(0);
+    } else if (strcmp(command, "trc0") == 0 || strcmp(command, "trc1") == 0 ||
+               strcmp(command, "trc2") == 0) {
+        setRegionalClean(command[3] - '0');
+    } else if (strncmp(command, "tsd", 3) == 0) {
+        if (valid_number(command + 3))
+            touch_monitor_set_settle_ms(atoi(command + 3));
+    } else if (strncmp(command, "tsm", 3) == 0) {
+        if (valid_number(command + 3))
+            touch_monitor_set_max_speed_after_lift_ms(atoi(command + 3));
     } else if (strncmp(command, "stw", 3) == 0) {
         if(valid_number(command+3))
             setWhiteThreshold(command+3);
@@ -588,6 +769,7 @@ _Noreturn void setupServer() {
             LOGE("Socket accept failed: %s", strerror(errno));
             continue;
         }
+        uid_t peer_uid = peerUid(client_sockfd);
 
         while (1) {
             memset(buffer, 0, BUFFER_SIZE);
@@ -596,7 +778,7 @@ _Noreturn void setupServer() {
                 buffer[num_read] = '\0';
                 char* cmd = strtok(buffer, "\n");
                 while (cmd != NULL) {
-                    processCommand(cmd);
+                    processCommand(cmd, client_sockfd, peer_uid);
                     cmd = strtok(NULL, "\n");
                 }
             } else if (num_read == 0) {
@@ -633,6 +815,9 @@ int main(void) {
         }
     }
 
+    touch_monitor_callbacks callbacks = { onScrollStarted, onScrollEnded, panel_activity_last_update_ms };
+    panel_activity_start();
+    touch_monitor_start(callbacks);
     setupServer();
     return 0;
 }

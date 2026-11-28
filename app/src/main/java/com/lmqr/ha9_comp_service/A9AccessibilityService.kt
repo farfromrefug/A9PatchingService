@@ -13,12 +13,15 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
@@ -33,11 +36,24 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.preference.PreferenceManager
 import com.lmqr.ha9_comp_service.button_mapper.ButtonActionManager
+import com.lmqr.ha9_comp_service.colors.AppColorsManager
+import com.lmqr.ha9_comp_service.colors.ColorKeys
+import com.lmqr.ha9_comp_service.colors.bindColors
+import com.lmqr.ha9_comp_service.colors.showColorsSection
+import com.lmqr.ha9_comp_service.colors.showColors
 import com.lmqr.ha9_comp_service.command_runners.CommandRunner
 import com.lmqr.ha9_comp_service.command_runners.Commands
 import com.lmqr.ha9_comp_service.command_runners.UnixSocketCommandRunner
 import com.lmqr.ha9_comp_service.databinding.FloatingMenuLayoutBinding
+import com.lmqr.ha9_comp_service.offline.AndroidNetwork
+import com.lmqr.ha9_comp_service.offline.OfflineMode
+import com.lmqr.ha9_comp_service.offline.OfflineStrip
 import kotlin.math.max
+
+// SystemUI draws the always-on display within about 0.5 s of screen off (DozeUi pushes a second
+// frame after 500 ms); an earlier clear would refresh the app that was on screen instead.
+private const val CLEAR_ON_LOCK_DELAY_MS = 1000L
+private const val OFFLINE_VIBRATION_MS = 40L
 
 
 class A9AccessibilityService : AccessibilityService(),
@@ -47,6 +63,10 @@ class A9AccessibilityService : AccessibilityService(),
     private lateinit var staticAODOpacityManager: StaticAODOpacityManager
     private lateinit var sharedPreferences: SharedPreferences
     private lateinit var buttonActionManager: ButtonActionManager
+    private lateinit var appColorsManager: AppColorsManager
+    private lateinit var network: AndroidNetwork
+    private lateinit var offlineMode: OfflineMode
+    private lateinit var offlineStrip: OfflineStrip
     private var isScreenOn = true
 
     private val receiver: BroadcastReceiver = object : BroadcastReceiver() {
@@ -61,6 +81,11 @@ class A9AccessibilityService : AccessibilityService(),
                         handler.postDelayed({
                             commandRunner.runCommands(arrayOf(Commands.SPEED_CLEAR))
                         }, 150)
+                    if (sharedPreferences.getBoolean("clear_on_lock", false))
+                        handler.postDelayed({
+                            if (!isScreenOn)
+                                commandRunner.runCommands(arrayOf(Commands.FORCE_CLEAR))
+                        }, CLEAR_ON_LOCK_DELAY_MS)
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOn = true
@@ -102,6 +127,17 @@ class A9AccessibilityService : AccessibilityService(),
                 "EINK_REFRESH_SPEED_FAST" -> {
                     refreshModeManager.changeMode(RefreshMode.SPEED)
                 }
+
+                "EINK_REFRESH_TEMPORARY" -> {
+                    val mode = intent.getStringExtra("mode")
+                        ?.let { name -> RefreshMode.entries.firstOrNull { it.name == name } }
+                        ?: return
+                    refreshModeManager.overrideTemporarily(mode)
+                }
+
+                "EINK_REFRESH_RESTORE" -> {
+                    refreshModeManager.clearTemporaryMode()
+                }
             }
         }
     }
@@ -142,6 +178,14 @@ class A9AccessibilityService : AccessibilityService(),
         )
 
         buttonActionManager = ButtonActionManager(commandRunner)
+        appColorsManager = AppColorsManager(sharedPreferences, commandRunner)
+        network = AndroidNetwork(this)
+        offlineMode = OfflineMode(sharedPreferences, commandRunner)
+        offlineStrip = OfflineStrip(this)
+        sharedPreferences.edit()
+            .putBoolean(OfflineMode.KEY_SUPPORTED, OfflineMode.isSupportedBy(commandRunner.query(Commands.VERSION)))
+            .apply()
+        network.listen(offlineMode::onNetworkTurnedOn)
 
         val filterScreen = IntentFilter()
         filterScreen.addAction(Intent.ACTION_SCREEN_ON)
@@ -155,6 +199,8 @@ class A9AccessibilityService : AccessibilityService(),
         filterEink.addAction("EINK_REFRESH_SPEED_BALANCED")
         filterEink.addAction("EINK_REFRESH_SPEED_SMOOTH")
         filterEink.addAction("EINK_REFRESH_SPEED_FAST")
+        filterEink.addAction("EINK_REFRESH_TEMPORARY")
+        filterEink.addAction("EINK_REFRESH_RESTORE")
         registerReceiver(receiverEink, filterEink, RECEIVER_EXPORTED)
 
         contentResolver.registerContentObserver(
@@ -169,6 +215,7 @@ class A9AccessibilityService : AccessibilityService(),
         staticAODOpacityManager.applyMode()
         staticAODOpacityManager.applyReader()
         updateMaxBrightness(sharedPreferences)
+        updateScrollSpeed(sharedPreferences)
     }
 
     override fun onInterrupt() {
@@ -261,11 +308,7 @@ class A9AccessibilityService : AccessibilityService(),
                 } else {
                     root.visibility = View.VISIBLE
                     lightSeekbar.progress = max(SystemSettingsManager.getBrightnessFromSetting(this@A9AccessibilityService) - 1, 0)
-                    buttonNight.text = when(SystemSettingsManager.getNightLightMode(this@A9AccessibilityService)){
-                        SystemSettingsManager.NightLightMode.Manual -> "Manual"
-                        SystemSettingsManager.NightLightMode.Auto -> "Auto"
-                        else -> "OFF"
-                    }
+                    showNightLight(this@A9AccessibilityService)
                     updateButtons(refreshModeManager.currentMode)
                     val staticAodVisibility =
                         if(!sharedPreferences.getBoolean("disable_show_per_app_aod_settings", false))
@@ -275,7 +318,10 @@ class A9AccessibilityService : AccessibilityService(),
                     enableReaderModeText.setIsReader(staticAODOpacityManager.isReader)
                     staticAodText.visibility = staticAodVisibility
                     staticAodLinearLayout.visibility = staticAodVisibility
+                    showScrollSpeed(sharedPreferences)
+                    showColorsSection(sharedPreferences)
                     updateButtons(staticAODOpacityManager.currentOpacity, staticAODOpacityManager.isReader)
+                    showColors(appColorsManager)
                 }
             } ?: run {
 
@@ -291,10 +337,15 @@ class A9AccessibilityService : AccessibilityService(),
                     width = WindowManager.LayoutParams.MATCH_PARENT
                     height = WindowManager.LayoutParams.WRAP_CONTENT
                     gravity = Gravity.BOTTOM
-                    y = getNavBarHeight()
+                    y = menuBottomOffset(
+                        Settings.Secure.getInt(contentResolver, NAVIGATION_MODE, 0),
+                        getNavBarHeight(),
+                    )
                 }
 
                 menuBinding = FloatingMenuLayoutBinding.bind(view).apply {
+                    applyMenuShape(this@A9AccessibilityService)
+                    keepControlsAboveSystemGestures(this@A9AccessibilityService)
                     root.setOnTouchListener { _, event ->
                         if (event.action == MotionEvent.ACTION_OUTSIDE)
                             close()
@@ -383,23 +434,12 @@ class A9AccessibilityService : AccessibilityService(),
                         }
                     )
 
-                    buttonNight.text = when(SystemSettingsManager.getNightLightMode(this@A9AccessibilityService)){
-                        SystemSettingsManager.NightLightMode.Manual -> "Manual"
-                        SystemSettingsManager.NightLightMode.Auto -> "Auto"
-                        else -> "OFF"
-                    }
-
-                    buttonNight.setOnClickListener {
-                        val nextMode = SystemSettingsManager.setNextNightLightMode(this@A9AccessibilityService)
-                        buttonNight.text = when(nextMode){
-                            SystemSettingsManager.NightLightMode.Manual -> "Manual"
-                            SystemSettingsManager.NightLightMode.Auto -> "Auto"
-                            else -> "OFF"
-                        }
-                    }
+                    bindNightLight(this@A9AccessibilityService)
 
                     updateButtons(refreshModeManager.currentMode)
                     updateButtons(staticAODOpacityManager.currentOpacity, staticAODOpacityManager.isReader)
+                    bindColors(appColorsManager, sharedPreferences)
+                    bindScrollSpeed(sharedPreferences)
 
                     wm.addView(root, layoutParams)
                 }
@@ -409,7 +449,18 @@ class A9AccessibilityService : AccessibilityService(),
         }
     }
 
+    fun toggleOffline() {
+        if (!sharedPreferences.getBoolean(OfflineMode.KEY_SUPPORTED, false))
+            return
+        offlineMode.toggle()
+        @Suppress("DEPRECATION")
+        (getSystemService(VIBRATOR_SERVICE) as Vibrator?)
+            ?.vibrate(VibrationEffect.createOneShot(OFFLINE_VIBRATION_MS, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
     override fun onDestroy() {
+        network.stop()
+        offlineStrip.remove()
         commandRunner.onDestroy()
         sharedPreferences.unregisterOnSharedPreferenceChangeListener(this)
         unregisterReceiver(receiver)
@@ -417,6 +468,7 @@ class A9AccessibilityService : AccessibilityService(),
     }
 
     override fun onServiceConnected() {
+        offlineStrip.show(offlineMode.isOn)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -431,15 +483,31 @@ class A9AccessibilityService : AccessibilityService(),
                 menuBinding.updateButtons(refreshModeManager.currentMode)
                 staticAODOpacityManager.onAppChange(pkgName)
                 menuBinding.updateButtons(staticAODOpacityManager.currentOpacity, staticAODOpacityManager.isReader)
+                appColorsManager.onAppChange(pkgName)
+                menuBinding.showColors(appColorsManager)
             } catch (_: PackageManager.NameNotFoundException) {
             }
         }
     }
 
     private fun updateColorScheme(sharedPreferences: SharedPreferences) = sharedPreferences.run {
-        val type = getString("color_scheme_type", "5")
-        val colorString = getInt("color_scheme_color", 20).progressToHex()
-        commandRunner.runCommands(arrayOf("theme $type $colorString"))
+        val command = ColorSchemeCommand.of(
+            getString("color_scheme_type", ColorSchemeCommand.SYSTEM_THEME),
+            getInt("color_scheme_color", 20).progressToHex()
+        ) ?: return@run
+        commandRunner.runCommands(arrayOf(command))
+    }
+
+    private fun updateScrollSpeed(sharedPreferences: SharedPreferences) = sharedPreferences.run {
+        val settle = getString("scroll_speed_settle", "150")?.toIntOrNull() ?: 150
+        val maxAfterLift = getString("scroll_speed_max_after_lift", "800")?.toIntOrNull() ?: 800
+        commandRunner.runCommands(
+            arrayOf(
+                Commands.SCROLL_SPEED_SETTLE(settle),
+                Commands.SCROLL_SPEED_MAX_AFTER_LIFT(maxAfterLift),
+                Commands.SCROLL_SPEED(getBoolean(SCROLL_SPEED_BOOST, false)),
+            )
+        )
     }
 
     private fun updateMaxBrightness(sharedPreferences: SharedPreferences) = sharedPreferences.run {
@@ -453,12 +521,22 @@ class A9AccessibilityService : AccessibilityService(),
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         when (key) {
+            SCROLL_SPEED_BOOST, "scroll_speed_settle", "scroll_speed_max_after_lift" -> {
+                sharedPreferences?.let { updateScrollSpeed(it) }
+            }
+
+            OfflineMode.KEY_ON -> offlineStrip.show(offlineMode.isOn)
+
             "override_max_brightness" -> {
                 sharedPreferences?.let { updateMaxBrightness(it) }
             }
 
             "static_lockscreen_opacity", "static_lockscreen_type", "static_lockscreen_bg_opacity", "static_lockscreen_mix_color" -> {
                 staticAODOpacityManager.applyMode()
+            }
+
+            ColorKeys.EPD_CONTRAST, ColorKeys.EPD_BLACK, ColorKeys.EPD_WHITE -> {
+                appColorsManager.applyPanelLevels()
             }
 
             "color_scheme_type", "color_scheme_color" -> {
@@ -515,23 +593,16 @@ fun FloatingMenuLayoutBinding?.updateButtons(mode: AODOpacity, isReader: Boolean
 }
 
 fun Button.deselect() {
-    setBackgroundResource(R.drawable.drawable_border_normal)
+    setBackgroundColor(Color.TRANSPARENT)
     setTextColor(Color.BLACK)
 }
 
 fun Button.select() {
-    setBackgroundResource(R.drawable.drawable_border_pressed)
+    setBackgroundColor(Color.BLACK)
     setTextColor(Color.WHITE)
 }
 
 fun TextView.setIsReader(isReader: Boolean) {
-    text = if(isReader)
-        "ON"
-    else
-        "OFF"
-    val endDrawableId = if(isReader)
-        R.drawable.baseline_book_24
-    else
-        R.drawable.baseline_book_closed_24
-    setCompoundDrawablesWithIntrinsicBounds(0, 0, endDrawableId, 0)
+    setText(if (isReader) R.string.reader_on else R.string.reader_off)
+    setTypeface(null, if (isReader) Typeface.BOLD else Typeface.NORMAL)
 }
